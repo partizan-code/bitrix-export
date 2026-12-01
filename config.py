@@ -28,10 +28,11 @@ try:
             )
         load_dotenv(_dev_env)
         if not all(
-            os.environ.get(key, "").strip() for key in ("TG_BOT_TOKEN", "TG_CHAT_ID")
+            os.environ.get(key, "").strip()
+            for key in ("TG_BOT_TOKEN", "TG_CHAT_ID", "ADMIN_ID")
         ):
             raise ValueError(
-                "Задайте TG_BOT_TOKEN и TG_CHAT_ID в .env.dev или окружении"
+                "Задайте TG_BOT_TOKEN, TG_CHAT_ID и ADMIN_ID в .env.dev или окружении"
             )
     load_dotenv(os.path.join(BASE_DIR, ".env"))
 except ImportError:
@@ -114,6 +115,7 @@ INCREMENTAL_OVERLAP_HOURS = 24  # перекрытие окна изменени
 REEXPORT_CLOSED_ON_CHANGE = False
 
 # Ежедневное расписание выгрузки внутри Telegram-бота
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "").strip() or "0")  # чат ошибок расписания
 EXPORT_SCHEDULE_HOUR = 21  # ежедневный запуск внутри Telegram-бота
 EXPORT_SCHEDULE_MINUTE = 0
 EXPORT_SCHEDULE_TZ = "Europe/Minsk"  # не зависит от часового пояса сервера

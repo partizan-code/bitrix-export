@@ -7,6 +7,7 @@
   - по завершении присылает ZIP-архив снимка (если <= ~45 МБ,
     иначе — путь на сервере).
 Ежедневный запуск через APScheduler: занятый прогон пропускается до завтра.
+По расписанию сообщения и ZIP не отправляются; ошибки — кратко в ADMIN_ID.
 """
 
 import asyncio
@@ -158,11 +159,11 @@ def fmt_done(p, returncode):
 
 
 # ------------------------------------------------------------------ мониторинг
-async def monitor(messages: list[Message], proc: subprocess.Popen) -> None:
+async def monitor(messages: list[Message], proc: subprocess.Popen) -> dict | None:
     """Обновлять прогресс и отправлять результат в чаты запуска."""
     last_text = ""
     while proc.poll() is None:
-        text = fmt_progress(read_progress())
+        text = fmt_progress(read_progress()) if messages else ""
         if text != last_text:
             for msg in messages:
                 try:
@@ -188,6 +189,7 @@ async def monitor(messages: list[Message], proc: subprocess.Popen) -> None:
             await send_result(msg, p, proc.returncode)
         except TelegramAPIError as e:
             log.warning("Не удалось отправить результат выгрузки: {}", e)
+    return p
 
 
 async def send_result(msg: Message, progress: dict | None, returncode: int) -> None:
@@ -217,27 +219,57 @@ async def send_result(msg: Message, progress: dict | None, returncode: int) -> N
         )
 
 
-async def scheduled_run(bot: Bot) -> None:
-    """Пропустить занятый запуск без ожидания и повторов в течение дня."""
-    if START_LOCK.locked():
-        log.info("Выгрузка по расписанию пропущена: выполняется запуск выгрузки")
+def scheduled_error(progress: dict | None, returncode: int) -> str:
+    """Краткая суть сбоя без содержимого карточек, путей и текстов исключений."""
+    if returncode:
+        return f"процесс завершился с кодом {returncode}"
+    p = progress or {}
+    errors = []
+    if p.get("errors"):
+        errors.append("ошибки обработки объектов")
+    for key, description in (
+        ("sqlite_status", "не удалось сохранить SQLite"),
+        ("google_drive_status", "не удалось загрузить базу на Google Drive"),
+        ("google_drive_snapshot_status", "не удалось загрузить ZIP на Google Drive"),
+    ):
+        if p.get(key) == "error":
+            errors.append(description)
+    return "; ".join(errors)
+
+
+async def notify_admin(bot: Bot, error: str) -> None:
+    """Отправить одно краткое уведомление; сбой доставки оставить в логах."""
+    if not config.ADMIN_ID:
+        log.error("Не задан ADMIN_ID: уведомление об ошибке расписания не отправлено")
         return
-    async with START_LOCK:
-        pid = await asyncio.to_thread(running_pid)
-        if pid or os.path.exists(os.path.join(config.DATA_DIR, "workspace.lock")):
-            log.info("Выгрузка по расписанию пропущена: рабочий каталог занят")
+    try:
+        await bot.send_message(config.ADMIN_ID, f"⚠️ Выгрузка по расписанию: {error}.")
+    except TelegramAPIError:
+        log.exception("Не удалось уведомить администратора об ошибке расписания")
+
+
+async def scheduled_run(bot: Bot) -> None:
+    """Запустить без сообщений и ZIP; при сбое кратко уведомить администратора."""
+    phase = "не удалось запустить выгрузку"
+    try:
+        if START_LOCK.locked():
+            log.info("Выгрузка по расписанию пропущена: выполняется запуск выгрузки")
             return
-        proc = await asyncio.to_thread(start_sync)
-    log.info("sync.py запущен по расписанию, PID {}", proc.pid)
-    messages = []
-    for chat_id in sorted(ALLOWED):
-        try:
-            messages.append(
-                await bot.send_message(chat_id, "🕘 Выгрузка запущена по расписанию…")
-            )
-        except TelegramAPIError as e:
-            log.warning("Не удалось уведомить чат {}: {}", chat_id, e)
-    await monitor(messages, proc)
+        async with START_LOCK:
+            pid = await asyncio.to_thread(running_pid)
+            if pid or os.path.exists(os.path.join(config.DATA_DIR, "workspace.lock")):
+                log.info("Выгрузка по расписанию пропущена: рабочий каталог занят")
+                return
+            proc = await asyncio.to_thread(start_sync)
+        log.info("sync.py запущен по расписанию, PID {}", proc.pid)
+        phase = "ошибка контроля выгрузки"
+        progress = await monitor([], proc)
+        error = scheduled_error(progress, proc.returncode)
+    except Exception:  # noqa: BLE001 — сбой задания не должен останавливать бота
+        log.exception("Ошибка выгрузки по расписанию: {}", phase)
+        error = phase
+    if error:
+        await notify_admin(bot, error)
 
 
 async def run_bot(bot: Bot) -> None:
@@ -322,6 +354,10 @@ def main():
             "Не задан TG_CHAT_ID. Укажите его в .env (для разработки — .env.dev) "
             "рядом с config.py — "
             "без него кнопкой мог бы воспользоваться любой"
+        )
+    if not config.ADMIN_ID:
+        raise SystemExit(
+            "Не задан ADMIN_ID. Укажите ID чата администратора в .env/.env.dev."
         )
     bot = Bot(TOKEN)
     log.info("Бот запущен: разрешённых чатов {}", len(ALLOWED))

@@ -59,7 +59,7 @@ Refresh token и Google client secret приложение не получает
 | [google_api.py](../google_api.py) | Добавление ZIP карточек новым файлом на Drive; согласованный ZIP SQLite через backup, очистка экспортных копий, обновление/переименование ZIP базы с сохранением ID и удаление старых дублей базы |
 | [parse_snapshot.py](../parse_snapshot.py) | Разбор полей и событий Markdown schema-v2, сохранение оформления для точного восстановления |
 | [import_snapshot.py](../import_snapshot.py) | Библиотека импорта готового ZIP в SQLite, без API/config; CLI — [scripts/import_snapshot.py](../scripts/import_snapshot.py), [схема](data.md#sqlite) |
-| [bot.py](../bot.py) | Ручной и ежедневный запуск `sync.py` через AsyncIOScheduler, общая блокировка запуска, прогресс и выдача ZIP в Telegram |
+| [bot.py](../bot.py) | Ручной и ежедневный запуск `sync.py` через AsyncIOScheduler, общая блокировка запуска; прогресс и ZIP при ручном запуске, только краткие ошибки в `ADMIN_ID` по расписанию |
 | [logging_setup.py](../logging_setup.py) | Два общих файла Loguru либо один через `configure_logging(diagnostic_path=...)`, маскирование секретов, перехват warning/error библиотек, аварийное завершение процесса |
 
 Клиент повторяет сетевые сбои, HTTP 429, `QUERY_LIMIT_EXCEEDED` и

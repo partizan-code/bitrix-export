@@ -28,6 +28,7 @@ class BotTests(unittest.TestCase):
         cfg.EXPORT_SCHEDULE_HOUR = 21
         cfg.EXPORT_SCHEDULE_MINUTE = 0
         cfg.EXPORT_SCHEDULE_TZ = "Europe/Minsk"
+        cfg.ADMIN_ID = 99
         logging = types.ModuleType("logging_setup")
         logging.log = Mock()
         logging.run_cli = Mock()
@@ -70,7 +71,8 @@ class BotTests(unittest.TestCase):
         self.stack.enter_context(
             patch("socket.getaddrinfo", side_effect=AssertionError("DNS запрещён"))
         )
-        self.process = Mock(pid=123)
+        self.process = Mock(pid=123, returncode=0)
+        self.process.poll.return_value = 0
         self.popen = self.stack.enter_context(
             patch("subprocess.Popen", return_value=self.process)
         )
@@ -99,7 +101,7 @@ class BotTests(unittest.TestCase):
             patch.object(self.bot, "running_pid", side_effect=[123, None]),
             patch.object(self.bot, "start_sync", return_value=self.process) as start,
             patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
-            patch.object(self.bot, "monitor", new_callable=AsyncMock) as monitor,
+            patch.object(self.bot, "monitor", AsyncMock(return_value=None)) as monitor,
         ):
             self.finish(self.bot.scheduled_run(telegram))
             start.assert_not_called()
@@ -107,9 +109,8 @@ class BotTests(unittest.TestCase):
             monitor.assert_not_awaited()
             self.finish(self.bot.scheduled_run(telegram))
         start.assert_called_once_with()
-        monitor.assert_awaited_once_with(
-            [telegram.send_message.return_value], self.process
-        )
+        monitor.assert_awaited_once_with([], self.process)
+        telegram.send_message.assert_not_awaited()
 
     def test_schedule_skips_workspace_lock(self):
         lock = self.root / "workspace.lock"
@@ -133,25 +134,131 @@ class BotTests(unittest.TestCase):
         finally:
             self.bot.START_LOCK.release()
 
-    def test_schedule_notifies_all_chats_despite_telegram_failure(self):
-        message = Mock()
-        telegram = Mock(
-            send_message=AsyncMock(
-                side_effect=[self.bot.TelegramAPIError("Недоступно"), message]
-            )
-        )
+    def test_schedule_is_silent_and_does_not_send_archive(self):
+        telegram = Mock(send_message=AsyncMock(), send_document=AsyncMock())
+        self.process.poll.side_effect = [None, 0]
+        Path(self.bot.LOCK).write_text("123", encoding="utf-8")
         with (
             patch.object(self.bot, "ALLOWED", {7, 8}),
             patch.object(self.bot, "running_pid", return_value=None),
             patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
-            patch.object(self.bot, "monitor", new_callable=AsyncMock) as monitor,
+            patch.object(self.bot.asyncio, "sleep", new_callable=AsyncMock),
+            patch.object(self.bot, "read_progress", return_value={"stage": "done"}),
+            patch.object(self.bot, "send_result", new_callable=AsyncMock) as result,
+            patch.object(self.bot, "latest_zip") as latest_zip,
         ):
             self.finish(self.bot.scheduled_run(telegram))
         self.popen.assert_called_once()
+        telegram.send_message.assert_not_awaited()
+        telegram.send_document.assert_not_awaited()
+        result.assert_not_awaited()
+        latest_zip.assert_not_called()
+        self.assertFalse(Path(self.bot.LOCK).exists())
+
+    def test_schedule_reports_failures_only_to_admin(self):
+        for returncode, progress, expected in (
+            (1, None, "процесс завершился с кодом 1"),
+            (0, {"errors": 3}, "ошибки обработки объектов"),
+            (0, {"sqlite_status": "error"}, "не удалось сохранить SQLite"),
+            (
+                0,
+                {"google_drive_status": "error"},
+                "не удалось загрузить базу на Google Drive",
+            ),
+            (
+                0,
+                {"google_drive_snapshot_status": "error"},
+                "не удалось загрузить ZIP на Google Drive",
+            ),
+        ):
+            with self.subTest(progress=progress, returncode=returncode):
+                telegram = Mock(send_message=AsyncMock(), send_document=AsyncMock())
+                self.process.returncode = returncode
+                with (
+                    patch.object(self.bot, "running_pid", return_value=None),
+                    patch.object(
+                        self.bot.asyncio, "to_thread", side_effect=self.inline_thread
+                    ),
+                    patch.object(self.bot, "read_progress", return_value=progress),
+                    patch.object(
+                        self.bot, "send_result", new_callable=AsyncMock
+                    ) as result,
+                ):
+                    self.finish(self.bot.scheduled_run(telegram))
+                telegram.send_message.assert_awaited_once_with(
+                    99, f"⚠️ Выгрузка по расписанию: {expected}."
+                )
+                telegram.send_document.assert_not_awaited()
+                result.assert_not_awaited()
+
+    def test_schedule_combines_errors_without_details(self):
+        progress = {
+            "errors": 2,
+            "sqlite_status": "error",
+            "sqlite_error": "secret exception details",
+            "google_drive_snapshot_status": "error",
+            "zip": "private.zip",
+        }
         self.assertEqual(
-            [call.args[0] for call in telegram.send_message.await_args_list], [7, 8]
+            self.bot.scheduled_error(progress, 0),
+            "ошибки обработки объектов; не удалось сохранить SQLite; "
+            "не удалось загрузить ZIP на Google Drive",
         )
-        monitor.assert_awaited_once_with([message], self.process)
+
+    def test_schedule_logs_exceptions_and_sends_only_brief_reason(self):
+        for target, expected in (
+            ("start_sync", "не удалось запустить выгрузку"),
+            ("read_progress", "ошибка контроля выгрузки"),
+        ):
+            with self.subTest(target=target):
+                telegram = Mock(send_message=AsyncMock())
+                self.bot.log.reset_mock()
+                with (
+                    patch.object(self.bot, "running_pid", return_value=None),
+                    patch.object(
+                        self.bot.asyncio, "to_thread", side_effect=self.inline_thread
+                    ),
+                    patch.object(
+                        self.bot, target, side_effect=OSError("secret\n" * 1000)
+                    ),
+                ):
+                    self.finish(self.bot.scheduled_run(telegram))
+                self.bot.log.exception.assert_called_once()
+                telegram.send_message.assert_awaited_once_with(
+                    99, f"⚠️ Выгрузка по расписанию: {expected}."
+                )
+                self.assertFalse(self.bot.START_LOCK.locked())
+
+    def test_admin_delivery_failure_is_logged_without_broadcast(self):
+        telegram = Mock(
+            send_message=AsyncMock(side_effect=self.bot.TelegramAPIError("Недоступно"))
+        )
+        self.finish(self.bot.notify_admin(telegram, "не удалось запустить выгрузку"))
+        telegram.send_message.assert_awaited_once()
+        self.assertEqual(telegram.send_message.await_args.args[0], 99)
+        self.bot.log.exception.assert_called_once()
+
+    def test_bot_requires_admin_id(self):
+        with (
+            patch.object(self.bot, "TOKEN", "test-token"),
+            patch.object(self.bot.config, "ADMIN_ID", 0),
+            self.assertRaisesRegex(SystemExit, "Не задан ADMIN_ID"),
+        ):
+            self.bot.main()
+        self.bot.Bot.assert_not_called()
+
+    def test_manual_result_still_sends_archive(self):
+        message = Mock(
+            edit_text=AsyncMock(), answer=AsyncMock(), answer_document=AsyncMock()
+        )
+        with (
+            patch.object(self.bot, "latest_zip", return_value="snapshot.zip"),
+            patch.object(self.bot.os.path, "getsize", return_value=1024),
+        ):
+            self.finish(self.bot.send_result(message, {"zip": "snapshot.zip"}, 0))
+        message.edit_text.assert_awaited_once()
+        message.answer_document.assert_awaited_once()
+        message.answer.assert_not_awaited()
 
     def test_manual_start_is_blocked_after_scheduled_start(self):
         query = types.SimpleNamespace(
@@ -163,7 +270,7 @@ class BotTests(unittest.TestCase):
         with (
             patch.object(self.bot, "running_pid", side_effect=[None, 123]),
             patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
-            patch.object(self.bot, "monitor", new_callable=AsyncMock),
+            patch.object(self.bot, "monitor", AsyncMock(return_value=None)),
         ):
             self.finish(self.bot.scheduled_run(Mock(send_message=AsyncMock())))
             self.finish(self.bot.on_run(query))
