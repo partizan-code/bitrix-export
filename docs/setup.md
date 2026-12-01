@@ -150,6 +150,12 @@ Broker: не более `1 + GOOGLE_DRIVE_MAX_RETRIES` попыток на по�
 не более 60 с; числовой `Retry-After` учитывается с тем же пределом.
 HTTP 401/403/409, redirects и некорректный ответ не повторяются.
 
+Транспорт Drive создаётся через `googleapiclient.http.build_http()` с последующей
+установкой `GOOGLE_DRIVE_TIMEOUT`. Штатная настройка исключает HTTP 308 из
+`redirect_codes`: ответ `308 Resume Incomplete` обрабатывается как продолжение
+[resumable upload](https://developers.google.com/workspace/drive/api/guides/manage-uploads#resumable),
+в том числе без заголовка `Location`.
+
 Credentials отправляет `POST /api/v1/connections/{connection_id}/token` без тела
 с заголовками `Authorization: Bearer <api_key>`, `CF-Access-Client-Id`,
 `CF-Access-Client-Secret`. Redirects запрещены; HTTP-ресурс закрывается после

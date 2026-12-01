@@ -226,26 +226,114 @@ class GoogleDriveTests(unittest.TestCase):
         self.assertFalse(list(self.archive.parent.glob(".drive-*")))
 
     def test_service_uses_write_scope_and_timeout_without_network(self):
+        for options, timeout in (({}, 60), ({"timeout": 12}, 12)):
+            with (
+                self.subTest(timeout=timeout),
+                patch.object(google_api.BrokerCredentials, "refresh") as refresh,
+                patch.object(
+                    google_api, "build_http", wraps=google_api.build_http
+                ) as build_http,
+                patch.object(google_api, "AuthorizedHttp") as authorized,
+                patch.object(google_api, "build") as build,
+            ):
+                self.assertIs(
+                    google_api.create_drive_service(**BROKER_OPTIONS, **options),
+                    build.return_value,
+                )
+                refresh.assert_called_once_with(None)
+                build_http.assert_called_once_with()
+                transport = authorized.call_args.kwargs["http"]
+                self.addCleanup(transport.close)
+                self.assertEqual(transport.timeout, timeout)
+                self.assertNotIn(308, transport.redirect_codes)
+                self.assertIn(301, transport.redirect_codes)
+                credentials = authorized.call_args.args[0]
+                self.assertIsInstance(credentials, google_api.BrokerCredentials)
+                authorized.assert_called_once_with(
+                    credentials, http=transport, max_refresh_attempts=1
+                )
+                build.assert_called_once_with(
+                    "drive", "v3", http=authorized.return_value, cache_discovery=False
+                )
+
+    def test_resumable_upload_handles_308_without_location_then_200(self):
+        self.archive.parent.mkdir()
+        chunk_size = 8 * 1024 * 1024
+        self.archive.write_bytes(b"x" * (chunk_size + 1))
+        credentials = google_api.BrokerCredentials(**BROKER_OPTIONS)
+        credentials.token = "synthetic-google-token"
+        credentials.expiry = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
         with (
-            patch.object(google_api.BrokerCredentials, "refresh") as refresh,
-            patch.object(google_api.httplib2, "Http") as http,
-            patch.object(google_api, "AuthorizedHttp") as authorized,
-            patch.object(google_api, "build") as build,
+            patch.object(google_api, "BrokerCredentials", return_value=credentials),
+            patch.object(credentials, "refresh") as refresh,
+            closing(google_api.create_drive_service(**BROKER_OPTIONS)) as service,
         ):
-            self.assertIs(
-                google_api.create_drive_service(**BROKER_OPTIONS, timeout=12),
-                build.return_value,
+            transport = service._http.http
+            connection = Mock()
+            transport.connections["https:www.googleapis.com"] = connection
+            session_uri = "https://www.googleapis.com/upload/synthetic-session"
+            # Подменяем только сетевой обмен; обработка redirect остаётся настоящей.
+            with patch.object(
+                transport,
+                "_conn_request",
+                side_effect=[
+                    (
+                        google_api.httplib2.Response(
+                            {"status": "200", "location": session_uri}
+                        ),
+                        b"",
+                    ),
+                    (
+                        google_api.httplib2.Response(
+                            {"status": "308", "range": f"bytes=0-{chunk_size - 1}"}
+                        ),
+                        b"",
+                    ),
+                    (
+                        google_api.httplib2.Response({"status": "200"}),
+                        b'{"id": "new-id"}',
+                    ),
+                ],
+            ) as exchange:
+                self.assertEqual(
+                    google_api.add_archive(
+                        service, self.archive, "cards-folder", retries=0
+                    ),
+                    "new-id",
+                )
+            self.assertEqual(exchange.call_count, 3)
+            self.assertEqual(
+                [call.args[2] for call in exchange.call_args_list],
+                ["POST", "PUT", "PUT"],
             )
-        refresh.assert_called_once_with(None)
-        http.assert_called_once_with(timeout=12)
-        credentials = authorized.call_args.args[0]
-        self.assertIsInstance(credentials, google_api.BrokerCredentials)
-        authorized.assert_called_once_with(
-            credentials, http=http.return_value, max_refresh_attempts=1
-        )
-        build.assert_called_once_with(
-            "drive", "v3", http=authorized.return_value, cache_discovery=False
-        )
+            self.assertEqual(
+                [
+                    call.args[4].get("content-range")
+                    for call in exchange.call_args_list[1:]
+                ],
+                [
+                    f"bytes 0-{chunk_size - 1}/{chunk_size + 1}",
+                    f"bytes {chunk_size}-{chunk_size}/{chunk_size + 1}",
+                ],
+            )
+            refresh.assert_called_once_with(None)
+        connection.close.assert_called_once_with()
+        self.assertIn("загрузка 99%", self.logs.getvalue())
+        self.assertIn("загрузка 100%", self.logs.getvalue())
+
+    def test_authorized_http_failure_closes_transport(self):
+        with (
+            patch.object(google_api.BrokerCredentials, "refresh"),
+            patch.object(google_api, "build_http") as build_http,
+            patch.object(
+                google_api, "AuthorizedHttp", side_effect=RuntimeError("adapter failed")
+            ),
+            patch.object(google_api, "build") as build,
+            self.assertRaisesRegex(RuntimeError, "adapter failed"),
+        ):
+            google_api.create_drive_service(**BROKER_OPTIONS)
+        build_http.return_value.close.assert_called_once_with()
+        build.assert_not_called()
 
     def test_update_preserves_id_and_renames_archive_while_uploading_valid_zip(self):
         self.make_database()
@@ -505,6 +593,7 @@ class BrokerCredentialsTests(unittest.TestCase):
             patch.object(google_api.httplib2, "Http")
         )
         self.http = self.http_class.return_value
+        self.http.redirect_codes = frozenset({301, 302, 303, 307, 308})
         self.sleep = self.stack.enter_context(patch.object(google_api.time, "sleep"))
         self.http.request.return_value = self.response()
         self.credentials = google_api.BrokerCredentials(
@@ -699,11 +788,13 @@ class BrokerCredentialsTests(unittest.TestCase):
 
     def test_build_failure_closes_drive_http(self):
         with (
+            patch.object(google_api, "build_http") as build_http,
             patch.object(google_api, "build", side_effect=RuntimeError("build failed")),
-            self.assertRaises(RuntimeError),
+            self.assertRaisesRegex(RuntimeError, "build failed"),
         ):
             google_api.create_drive_service(**BROKER_OPTIONS)
-        self.assertEqual(self.http.close.call_count, 2)
+        self.http.close.assert_called_once_with()
+        build_http.return_value.close.assert_called_once_with()
 
     def test_invalid_scope_prevents_drive_client_creation(self):
         self.http.request.return_value = self.response(scopes=[])

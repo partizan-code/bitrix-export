@@ -17,7 +17,7 @@ from google.auth.credentials import Credentials
 from google.auth.exceptions import RefreshError
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
+from googleapiclient.http import MediaIoBaseUpload, build_http
 
 from logging_setup import log
 
@@ -206,13 +206,13 @@ def create_drive_service(
         retries=retries,
     )
     credentials.refresh(None)
-    http = AuthorizedHttp(
-        credentials, http=httplib2.Http(timeout=timeout), max_refresh_attempts=1
-    )
+    transport = build_http()
     try:
+        transport.timeout = timeout
+        http = AuthorizedHttp(credentials, http=transport, max_refresh_attempts=1)
         service = build("drive", "v3", http=http, cache_discovery=False)
     except Exception:
-        http.close()
+        transport.close()
         raise
     log.info("Google Drive: клиент готов")
     return service
