@@ -14,7 +14,11 @@
 ZIP (если включён и результат непустой), накопительная SQLite и, вне теста,
 state/registry. После успешного обновления SQLite `google_api` создаёт ZIP базы
 с датой снимка, очищает экспортные копии и обновляет/переименовывает файл на Google Drive.
-После подтверждения загрузки удаляет старые дубли базы; затем записывается итоговый прогресс.
+После подтверждения загрузки удаляет старые дубли базы. Независимый этап
+`google_api.upload_snapshot` отправляет готовый ZIP карточек через `files.create`
+новым файлом в отдельную папку; существующие ZIP карточек сохраняются.
+Он выполняется и при отключённой SQLite или ошибке её импорта/отправки.
+Затем записывается итоговый прогресс с отдельными результатами обеих загрузок.
 Сбой отправки не отменяет локальный результат. [Подключение](setup.md#google-drive).
 
 Google Drive авторизуется через `BrokerCredentials` в `google_api.py`.
@@ -52,7 +56,7 @@ Refresh token и Google client secret приложение не получает
 | [export_llm.py](../export_llm.py) | JSONL, Markdown, manifest, ZIP, имена/время снимка |
 | [source_sqlite.py](../source_sqlite.py) | Структурированный SQLite по исходным JSON/JSONL, функция `write_snapshot`; CLI — [scripts/source_sqlite.py](../scripts/source_sqlite.py), без API/config |
 | [snapshot_sqlite.py](../snapshot_sqlite.py) | Накопительная БД конечных карточек ZIP; версии без повторов, связи со слепками, проверка восстановления; вызывается из sync, CLI — [scripts/snapshot_sqlite.py](../scripts/snapshot_sqlite.py) |
-| [google_api.py](../google_api.py) | Согласованный ZIP SQLite через backup, очистка экспортных копий, обновление/переименование файла на Google Drive с сохранением ID и удаление старых дублей |
+| [google_api.py](../google_api.py) | Добавление ZIP карточек новым файлом на Drive; согласованный ZIP SQLite через backup, очистка экспортных копий, обновление/переименование ZIP базы с сохранением ID и удаление старых дублей базы |
 | [parse_snapshot.py](../parse_snapshot.py) | Разбор полей и событий Markdown schema-v2, сохранение оформления для точного восстановления |
 | [import_snapshot.py](../import_snapshot.py) | Библиотека импорта готового ZIP в SQLite, без API/config; CLI — [scripts/import_snapshot.py](../scripts/import_snapshot.py), [схема](data.md#sqlite) |
 | [bot.py](../bot.py) | Запуск `sync.py` без аргументов, прогресс и выдача ZIP в Telegram |

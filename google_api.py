@@ -1,4 +1,4 @@
-"""Согласованный ZIP SQLite, загрузка на Google Drive и очистка старых файлов."""
+"""Загрузка ZIP карточек и согласованной копии SQLite на Google Drive."""
 
 import json
 import os
@@ -305,6 +305,72 @@ def replace_archive(
         files.delete(fileId=old_id, supportsAllDrives=True).execute(num_retries=retries)
     log.info("Google Drive: старые архивы базы удалены ({})", len(old_ids))
     return file_id
+
+
+def add_archive(service, archive_path: Path, folder_id: str, retries: int = 3) -> str:
+    """Создать новый ZIP в папке Drive, сохранив все существующие файлы."""
+    archive_path = Path(archive_path)
+    if not folder_id.strip():
+        raise ValueError("Не задана папка Google Drive для ZIP карточек")
+    with archive_path.open("rb") as stream:
+        media = MediaIoBaseUpload(
+            stream,
+            mimetype="application/zip",
+            chunksize=8 * 1024 * 1024,
+            resumable=True,
+        )
+        request = service.files().create(
+            body={"name": archive_path.name, "parents": [folder_id]},
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        )
+        log.info(
+            "Google Drive: ZIP карточек, загрузка 0% ({:.2f} МиБ)",
+            media.size() / 1024**2,
+        )
+        result = None
+        while result is None:
+            status, result = request.next_chunk(num_retries=retries)
+            if status is not None and result is None:
+                percent = min(int(status.progress() * 100), 99)
+                log.info("Google Drive: ZIP карточек, загрузка {}%", percent)
+    file_id = result.get("id")
+    if not isinstance(file_id, str) or not file_id.strip():
+        raise ValueError("Drive не подтвердил ID нового ZIP карточек")
+    log.info("Google Drive: ZIP карточек, загрузка 100%; новый файл добавлен")
+    return file_id
+
+
+def upload_snapshot(
+    archive_path: Path,
+    *,
+    broker_url: str,
+    connection_id: str,
+    api_key: str,
+    cf_access_client_id: str,
+    cf_access_client_secret: str,
+    folder_id: str,
+    timeout: int = 60,
+    retries: int = 3,
+) -> str:
+    """Загрузить готовый ZIP карточек новым файлом через OAuth Broker."""
+    if not Path(archive_path).is_file():
+        raise FileNotFoundError("ZIP карточек для загрузки отсутствует")
+    if not folder_id.strip():
+        raise ValueError("Не задана папка Google Drive для ZIP карточек")
+    with closing(
+        create_drive_service(
+            broker_url=broker_url,
+            connection_id=connection_id,
+            api_key=api_key,
+            cf_access_client_id=cf_access_client_id,
+            cf_access_client_secret=cf_access_client_secret,
+            timeout=timeout,
+            retries=retries,
+        )
+    ) as service:
+        return add_archive(service, archive_path, folder_id, retries)
 
 
 def upload_database(

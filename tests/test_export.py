@@ -167,6 +167,8 @@ def make_config(root):
         "MAKE_SNAPSHOT_ZIP": True,
         "SNAPSHOT_SQLITE_ENABLED": False,
         "GOOGLE_DRIVE_ENABLED": False,
+        "GOOGLE_DRIVE_SNAPSHOT_ENABLED": False,
+        "GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID": "synthetic-cards-folder",
         "GOOGLE_DRIVE_FOLDER_ID": "synthetic-folder",
         "GOOGLE_DRIVE_ARCHIVE_NAME": "snapshots_{stamp}.zip",
         "OAUTH_BROKER_URL": "https://broker.example.invalid",
@@ -784,6 +786,107 @@ class ExportTests(unittest.TestCase):
             self.run_sync()
         upload.assert_not_called()
         self.assertNotIn("google_drive_status", self.read_json("data/progress.json"))
+
+    def test_snapshot_drive_upload_uses_finished_zip_after_state_without_sqlite(self):
+        self.cfg.GOOGLE_DRIVE_SNAPSHOT_ENABLED = True
+
+        def upload(archive, **kwargs):
+            self.assertTrue((self.root / "data" / "state.json").is_file())
+            self.assertEqual(archive.parent, self.root / "export")
+            self.assertTrue(archive.name.startswith("Снимок "))
+            with ZipFile(archive) as snapshot:
+                self.assertIn("manifest.json", snapshot.namelist())
+                self.assertTrue(
+                    any(name.endswith(".md") for name in snapshot.namelist())
+                )
+            self.assertEqual(
+                kwargs,
+                {
+                    "broker_url": self.cfg.OAUTH_BROKER_URL,
+                    "connection_id": self.cfg.OAUTH_BROKER_CONNECTION_ID,
+                    "api_key": self.cfg.OAUTH_BROKER_API_KEY,
+                    "cf_access_client_id": self.cfg.CLOUDFLARE_ACCESS_CLIENT_ID,
+                    "cf_access_client_secret": self.cfg.CLOUDFLARE_ACCESS_CLIENT_SECRET,
+                    "folder_id": self.cfg.GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID,
+                    "timeout": 1,
+                    "retries": 0,
+                },
+            )
+            self.assertEqual(
+                self.read_json("data/progress.json")["stage"], "google_drive_snapshot"
+            )
+            return "cards-id"
+
+        with patch.object(
+            self.sync.google_api, "upload_snapshot", side_effect=upload
+        ) as upload_mock:
+            self.run_sync()
+        upload_mock.assert_called_once()
+        progress = self.read_json("data/progress.json")
+        self.assertEqual(progress["stage"], "done")
+        self.assertEqual(progress["google_drive_snapshot_status"], "uploaded")
+        self.assertEqual(progress["google_drive_snapshot_file_id"], "cards-id")
+
+    def test_snapshot_drive_failure_keeps_zip_state_and_sqlite_upload_result(self):
+        self.cfg.GOOGLE_DRIVE_SNAPSHOT_ENABLED = True
+        self.cfg.SNAPSHOT_SQLITE_ENABLED = self.cfg.GOOGLE_DRIVE_ENABLED = True
+        with (
+            patch.object(
+                self.sync.google_api, "upload_database", return_value="database-id"
+            ),
+            patch.object(
+                self.sync.google_api, "upload_snapshot", side_effect=OSError("secret")
+            ),
+        ):
+            self.run_sync()
+        progress = self.read_json("data/progress.json")
+        self.assertEqual(progress["stage"], "done")
+        self.assertEqual(progress["google_drive_status"], "uploaded")
+        self.assertEqual(progress["google_drive_snapshot_status"], "error")
+        self.assertNotIn("secret", json.dumps(progress))
+        self.assertTrue((self.root / "data" / "state.json").is_file())
+        self.assertTrue(list((self.root / "export").glob("*.zip")))
+        self.assertTrue(Path(self.cfg.SNAPSHOT_SQLITE_PATH).is_file())
+
+    def test_snapshot_drive_upload_survives_sqlite_import_or_upload_failure(self):
+        self.cfg.GOOGLE_DRIVE_SNAPSHOT_ENABLED = True
+        self.cfg.SNAPSHOT_SQLITE_ENABLED = self.cfg.GOOGLE_DRIVE_ENABLED = True
+        for target in (
+            (self.sync.snapshot_sqlite, "import_snapshot"),
+            (self.sync.google_api, "upload_database"),
+        ):
+            with (
+                self.subTest(target=target[1]),
+                patch.object(*target, side_effect=OSError("synthetic failure")),
+                patch.object(
+                    self.sync.google_api, "upload_snapshot", return_value="cards-id"
+                ) as upload,
+            ):
+                self.run_sync()
+            upload.assert_called_once()
+            self.assertEqual(
+                self.read_json("data/progress.json")["google_drive_snapshot_status"],
+                "uploaded",
+            )
+
+    def test_snapshot_drive_skips_disabled_upload_or_absent_zip(self):
+        for enabled, make_zip, empty in (
+            (False, True, False),
+            (True, False, False),
+            (True, True, True),
+        ):
+            with self.subTest(enabled=enabled, make_zip=make_zip, empty=empty):
+                self.cfg.GOOGLE_DRIVE_SNAPSHOT_ENABLED = enabled
+                self.cfg.MAKE_SNAPSHOT_ZIP = make_zip
+                if empty:
+                    self.cfg.EXPORT_TYPE = "full"
+                    self.client.rows = {"deal": [], "lead": []}
+                with patch.object(self.sync.google_api, "upload_snapshot") as upload:
+                    self.run_sync()
+                upload.assert_not_called()
+                self.assertNotIn(
+                    "google_drive_snapshot_status", self.read_json("data/progress.json")
+                )
 
     def test_incremental_snapshot(self):
         self.run_sync()

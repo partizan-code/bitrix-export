@@ -85,6 +85,19 @@ class BotTests(unittest.TestCase):
                     expected, self.bot.fmt_done({"google_drive_status": status}, 0)
                 )
         self.assertIn("Google Drive", self.bot.fmt_progress({"stage": "google_drive"}))
+        for status, expected in (
+            ("uploaded", "ZIP карточек добавлен новым файлом"),
+            ("error", "загрузка ZIP карточек не удалась"),
+        ):
+            with self.subTest(snapshot_status=status):
+                self.assertIn(
+                    expected,
+                    self.bot.fmt_done({"google_drive_snapshot_status": status}, 0),
+                )
+        self.assertIn(
+            "ZIP карточек",
+            self.bot.fmt_progress({"stage": "google_drive_snapshot"}),
+        )
 
     def test_start_holds_lock_until_pid_is_published(self):
         queries = [

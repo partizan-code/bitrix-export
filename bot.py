@@ -122,6 +122,8 @@ def fmt_progress(p):
         )
     if p.get("stage") == "google_drive":
         return "⏳ Архивация SQLite и загрузка на Google Drive…"
+    if p.get("stage") == "google_drive_snapshot":
+        return "⏳ Загрузка ZIP карточек на Google Drive…"
     return "⏳ Финальная сборка (manifest, архив)…"
 
 
@@ -146,6 +148,10 @@ def fmt_done(p, returncode):
         text += "\nGoogle Drive: архив базы обновлён."
     elif p and p.get("google_drive_status") == "error":
         text += "\n⚠️ Google Drive: загрузка базы не удалась — см. error.log."
+    if p and p.get("google_drive_snapshot_status") == "uploaded":
+        text += "\nGoogle Drive: ZIP карточек добавлен новым файлом."
+    elif p and p.get("google_drive_snapshot_status") == "error":
+        text += "\n⚠️ Google Drive: загрузка ZIP карточек не удалась — см. error.log."
     return text
 
 

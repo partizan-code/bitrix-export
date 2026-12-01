@@ -58,6 +58,93 @@ class GoogleDriveTests(unittest.TestCase):
             connection.execute("CREATE TABLE messages (text TEXT)")
             connection.execute("INSERT INTO messages VALUES ('Привет')")
 
+    def test_snapshot_upload_creates_new_files_even_with_the_same_name(self):
+        self.archive.parent.mkdir()
+        with ZipFile(self.archive, "w") as archive:
+            archive.writestr("карточка.md", "Текст карточки")
+        before = self.archive.read_bytes()
+        for file_id in ("first-id", "second-id"):
+            with self.subTest(file_id=file_id):
+                self.files.create.return_value.next_chunk.side_effect = [
+                    (Mock(progress=Mock(return_value=1.0)), None),
+                    (None, {"id": file_id}),
+                ]
+                with patch.object(
+                    google_api, "create_drive_service", return_value=self.service
+                ) as create_service:
+                    self.assertEqual(
+                        google_api.upload_snapshot(
+                            self.archive,
+                            folder_id="cards-folder",
+                            timeout=12,
+                            retries=2,
+                            **BROKER_OPTIONS,
+                        ),
+                        file_id,
+                    )
+                create_service.assert_called_once_with(
+                    timeout=12, retries=2, **BROKER_OPTIONS
+                )
+                options = self.files.create.call_args.kwargs
+                self.assertEqual(
+                    options["body"],
+                    {"name": self.archive.name, "parents": ["cards-folder"]},
+                )
+                self.assertEqual(options["fields"], "id")
+                self.assertTrue(options["supportsAllDrives"])
+                self.assertEqual(options["media_body"].mimetype(), "application/zip")
+                self.assertTrue(options["media_body"].resumable())
+                self.assertTrue(options["media_body"].stream().closed)
+                self.files.create.return_value.next_chunk.assert_called_with(
+                    num_retries=2
+                )
+                self.assertEqual(self.archive.read_bytes(), before)
+        self.assertEqual(self.files.create.call_count, 2)
+        self.assertEqual(self.service.close.call_count, 2)
+        self.files.list.assert_not_called()
+        self.files.update.assert_not_called()
+        self.files.delete.assert_not_called()
+        self.assertIn("загрузка 99%", self.logs.getvalue())
+        self.assertIn("загрузка 100%", self.logs.getvalue())
+
+    def test_snapshot_upload_failure_closes_resources_and_preserves_archive(self):
+        self.archive.parent.mkdir()
+        self.archive.write_bytes(b"synthetic snapshot")
+        for outcome in (OSError("secret"), (None, {}), (None, {"id": ""})):
+            with self.subTest(outcome=outcome):
+                self.service.reset_mock()
+                self.files.create.return_value.next_chunk.side_effect = [outcome]
+                with (
+                    patch.object(
+                        google_api, "create_drive_service", return_value=self.service
+                    ),
+                    self.assertRaises((OSError, ValueError)),
+                ):
+                    google_api.upload_snapshot(
+                        self.archive, folder_id="cards-folder", **BROKER_OPTIONS
+                    )
+                self.service.close.assert_called_once_with()
+                self.assertTrue(
+                    self.files.create.call_args.kwargs["media_body"].stream().closed
+                )
+                self.assertEqual(self.archive.read_bytes(), b"synthetic snapshot")
+                self.files.delete.assert_not_called()
+        self.assertNotIn("загрузка 100%", self.logs.getvalue())
+
+    def test_invalid_snapshot_destination_or_missing_zip_does_not_authorize(self):
+        with patch.object(google_api, "create_drive_service") as create_service:
+            with self.assertRaises(FileNotFoundError):
+                google_api.upload_snapshot(
+                    self.archive, folder_id="cards-folder", **BROKER_OPTIONS
+                )
+            self.archive.parent.mkdir()
+            self.archive.write_bytes(b"synthetic snapshot")
+            with self.assertRaises(ValueError):
+                google_api.upload_snapshot(
+                    self.archive, folder_id=" ", **BROKER_OPTIONS
+                )
+        create_service.assert_not_called()
+
     def test_zip_contains_committed_wal_data_and_replaces_previous_archive(self):
         self.archive.parent.mkdir()
         self.archive.write_bytes(b"previous archive")

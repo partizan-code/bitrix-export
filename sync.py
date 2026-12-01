@@ -10,7 +10,8 @@
     -> чаты открытых линий -> комментарии/письма/задачи -> нормализация
     -> export/snapshot/{Сделки,Лиды}/{Активные,Завершенные,Технические}/*.md
     -> manifest.json -> ZIP «LEXS выгрузка из Битрикс24 на дату ....zip»
-    -> накопительная SQLite -> ZIP базы -> замена архива на Google Drive
+    -> накопительная SQLite -> ZIP базы -> замена архива базы на Google Drive
+    -> добавление ZIP карточек новым файлом на Google Drive
 
 Каждый ZIP — ПОЛНЫЙ актуальный снимок (FULL_SNAPSHOT), не дельта:
 закрытые/технические сущности, уже выгруженные и не изменившиеся,
@@ -983,6 +984,45 @@ def _main():
             }
             log.info("Google Drive: архив SQLite обновлён, старые дубли удалены")
 
+    snapshot_drive_result = {}
+    if zpath and getattr(config, "GOOGLE_DRIVE_SNAPSHOT_ENABLED", False):
+        _progress(
+            entity=None,
+            stage="google_drive_snapshot",
+            deals=total_deals,
+            leads=total_leads,
+        )
+        try:
+            with measure("stage.google_drive_snapshot"):
+                file_id = google_api.upload_snapshot(
+                    Path(zpath),
+                    broker_url=config.OAUTH_BROKER_URL,
+                    connection_id=config.OAUTH_BROKER_CONNECTION_ID,
+                    api_key=config.OAUTH_BROKER_API_KEY,
+                    cf_access_client_id=config.CLOUDFLARE_ACCESS_CLIENT_ID,
+                    cf_access_client_secret=config.CLOUDFLARE_ACCESS_CLIENT_SECRET,
+                    folder_id=config.GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID,
+                    timeout=config.GOOGLE_DRIVE_TIMEOUT,
+                    retries=config.GOOGLE_DRIVE_MAX_RETRIES,
+                )
+        except Exception as error:  # noqa: BLE001 — локальная выгрузка уже сохранена
+            snapshot_drive_result = {"google_drive_snapshot_status": "error"}
+            # Ответы Google/Broker могут содержать секреты и авторизованные URL.
+            status = getattr(error, "status", None) or getattr(
+                getattr(error, "resp", None), "status", None
+            )
+            log.error(
+                "Не удалось загрузить ZIP карточек на Google Drive: {} (HTTP {})",
+                type(error).__name__,
+                status if isinstance(status, int) else "—",
+            )
+        else:
+            snapshot_drive_result = {
+                "google_drive_snapshot_status": "uploaded",
+                "google_drive_snapshot_file_id": file_id,
+            }
+            log.info("Google Drive: ZIP карточек добавлен новым файлом")
+
     _progress(
         entity=None,
         stage="done",
@@ -993,6 +1033,7 @@ def _main():
         zip=os.path.basename(zpath) if zpath else None,
         **sqlite_result,
         **drive_result,
+        **snapshot_drive_result,
     )
 
     log.info(
