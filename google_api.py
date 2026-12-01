@@ -1,15 +1,20 @@
 """Согласованный ZIP SQLite, загрузка на Google Drive и очистка старых файлов."""
 
+import json
 import os
 import re
 import sqlite3
+import time
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httplib2
-from google.oauth2.service_account import Credentials
+from google.auth.credentials import Credentials
+from google.auth.exceptions import RefreshError
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -17,6 +22,131 @@ from googleapiclient.http import MediaIoBaseUpload
 from logging_setup import log
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
+
+
+class BrokerError(RefreshError):
+    """Безопасная ошибка Broker без тела ответа, URL и заголовков."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class BrokerCredentials(Credentials):
+    """Получать краткоживущий Google token; refresh token остаётся в Broker."""
+
+    def __init__(
+        self,
+        *,
+        broker_url: str,
+        connection_id: str,
+        api_key: str,
+        cf_access_client_id: str,
+        cf_access_client_secret: str,
+        timeout: int = 60,
+        retries: int = 3,
+    ):
+        super().__init__()
+        try:
+            origin = urlsplit(broker_url)
+            valid_origin = (
+                origin.scheme == "https"
+                and not any(char.isspace() for char in broker_url)
+                and "\\" not in broker_url
+                and origin.hostname
+                and not origin.username
+                and not origin.password
+                and origin.path in {"", "/"}
+                and not origin.query
+                and not origin.fragment
+                and origin.port in {None, 443}
+            )
+        except ValueError:
+            valid_origin = False
+        if not valid_origin:
+            raise ValueError("OAUTH_BROKER_URL должен быть HTTPS origin без пути")
+        if not re.fullmatch(r"[a-f0-9]{32}", connection_id):
+            raise ValueError(
+                "OAUTH_BROKER_CONNECTION_ID должен содержать 32 hex-символа"
+            )
+        if any(
+            not value or any(char.isspace() for char in value)
+            for value in (api_key, cf_access_client_id, cf_access_client_secret)
+        ):
+            raise ValueError("Задайте ключ Broker и оба реквизита Cloudflare Access")
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("HTTP timeout должен быть положительным целым числом")
+        if type(retries) is not int or retries < 0:
+            raise ValueError("Число повторов должно быть неотрицательным целым числом")
+        self._url = (
+            broker_url.rstrip("/") + f"/api/v1/connections/{connection_id}/token"
+        )
+        self._connection_id = connection_id
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "CF-Access-Client-Id": cf_access_client_id,
+            "CF-Access-Client-Secret": cf_access_client_secret,
+        }
+        self._timeout, self._retries = timeout, retries
+
+    def refresh(self, request) -> None:
+        """Запросить Broker с ограниченными повторами; Google refresh не вызывать."""
+        self.token, self.expiry = None, None
+        for attempt in range(self._retries + 1):
+            started = datetime.now(UTC).replace(tzinfo=None)
+            status, retry_after = None, None
+            try:
+                with closing(httplib2.Http(timeout=self._timeout)) as http:
+                    # Не передавать секреты Cloudflare на другой origin при redirect.
+                    http.follow_redirects = False
+                    response, content = http.request(
+                        self._url, method="POST", headers=self._headers.copy()
+                    )
+                status = response.status
+                retry_after = response.get("retry-after")
+            except (OSError, httplib2.HttpLib2Error):
+                if attempt == self._retries:
+                    raise BrokerError("OAuth Broker: транспортный сбой") from None
+            else:
+                if status == 200:
+                    self._accept_token(content, started)
+                    return
+                if status not in {429, 500, 502, 503, 504} or attempt == self._retries:
+                    raise BrokerError("OAuth Broker: отказ выдачи токена", status)
+            delay = min(2**attempt, 60)
+            if isinstance(retry_after, str) and retry_after.isdecimal():
+                delay = min(int(retry_after), 60)
+            time.sleep(delay)
+
+    def _accept_token(self, content: bytes, started: datetime) -> None:
+        """Проверить контракт, scopes и остаток срока с запасом в 30 секунд."""
+        try:
+            data = json.loads(content)
+            if not isinstance(data, dict):
+                raise TypeError
+            token, lifetime, scopes = (
+                data.get("access_token"),
+                data.get("expires_in"),
+                data.get("scopes"),
+            )
+            if (
+                not isinstance(token, str)
+                or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+                or data.get("token_type") != "Bearer"
+                or data.get("connection_id") != self._connection_id
+                or type(lifetime) is not int
+                or not isinstance(scopes, list)
+                or not all(isinstance(scope, str) for scope in scopes)
+            ):
+                raise ValueError
+            if not set(SCOPES).issubset(scopes):
+                raise BrokerError("OAuth Broker: необходим полный scope Google Drive")
+            expiry = started + timedelta(seconds=lifetime) - timedelta(seconds=30)
+            if expiry <= datetime.now(UTC).replace(tzinfo=None):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            raise BrokerError("OAuth Broker: некорректный ответ токена") from None
+        self.token, self.expiry = token, expiry
 
 
 def make_database_zip(database_path: Path, archive_path: Path) -> Path:
@@ -54,13 +184,31 @@ def make_database_zip(database_path: Path, archive_path: Path) -> Path:
     return archive_path
 
 
-def create_drive_service(credentials_path: Path, timeout: int = 60):
-    """Создать клиент с ключом сервисного аккаунта и ограниченным HTTP-ожиданием."""
-    log.info("Google Drive: читаю ключ сервисного аккаунта и создаю клиент")
-    credentials = Credentials.from_service_account_file(
-        str(credentials_path), scopes=SCOPES
+def create_drive_service(
+    *,
+    broker_url: str,
+    connection_id: str,
+    api_key: str,
+    cf_access_client_id: str,
+    cf_access_client_secret: str,
+    timeout: int = 60,
+    retries: int = 3,
+):
+    """Создать Drive-клиент с обновлением credentials через OAuth Broker."""
+    log.info("Google Drive: получаю доступ через OAuth Broker и создаю клиент")
+    credentials = BrokerCredentials(
+        broker_url=broker_url,
+        connection_id=connection_id,
+        api_key=api_key,
+        cf_access_client_id=cf_access_client_id,
+        cf_access_client_secret=cf_access_client_secret,
+        timeout=timeout,
+        retries=retries,
     )
-    http = AuthorizedHttp(credentials, http=httplib2.Http(timeout=timeout))
+    credentials.refresh(None)
+    http = AuthorizedHttp(
+        credentials, http=httplib2.Http(timeout=timeout), max_refresh_attempts=1
+    )
     try:
         service = build("drive", "v3", http=http, cache_discovery=False)
     except Exception:
@@ -119,7 +267,7 @@ def replace_archive(
     if not matches:
         raise FileNotFoundError(
             "Архив базы не найден на Drive: загрузите первый ZIP от имени "
-            "пользователя и предоставьте сервисному аккаунту доступ"
+            "пользователя и предоставьте Google-аккаунту Connection доступ"
         )
     current = next(
         (item for item in matches if item["name"] == archive_path.name), matches[0]
@@ -163,7 +311,11 @@ def upload_database(
     database_path: Path,
     archive_path: Path,
     *,
-    credentials_path: Path,
+    broker_url: str,
+    connection_id: str,
+    api_key: str,
+    cf_access_client_id: str,
+    cf_access_client_secret: str,
     folder_id: str,
     timeout: int = 60,
     retries: int = 3,
@@ -172,11 +324,23 @@ def upload_database(
     log.info("Начинаю архивацию SQLite и загрузку на Google Drive")
     try:
         archive_path = make_database_zip(database_path, archive_path)
-        with closing(create_drive_service(credentials_path, timeout)) as service:
+        with closing(
+            create_drive_service(
+                broker_url=broker_url,
+                connection_id=connection_id,
+                api_key=api_key,
+                cf_access_client_id=cf_access_client_id,
+                cf_access_client_secret=cf_access_client_secret,
+                timeout=timeout,
+                retries=retries,
+            )
+        ) as service:
             return replace_archive(service, archive_path, folder_id, retries)
     except Exception as error:
-        # Не выводить ответ Google, содержимое ключа и авторизованные URL.
-        status = getattr(getattr(error, "resp", None), "status", None)
+        # Не выводить ответы Google/Broker, ключи и авторизованные URL.
+        status = getattr(error, "status", None) or getattr(
+            getattr(error, "resp", None), "status", None
+        )
         log.error(
             "Архивация/загрузка прервана: {} (HTTP {})",
             type(error).__name__,

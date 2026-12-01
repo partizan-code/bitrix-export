@@ -71,6 +71,9 @@ def configure_logging(*, diagnostic_path: str | None = None) -> None:
         config.WEBHOOK_URL,
         config.ASSEMBLYAI_API_KEY,
         os.environ.get("TG_BOT_TOKEN"),
+        getattr(config, "OAUTH_BROKER_API_KEY", None),
+        getattr(config, "CLOUDFLARE_ACCESS_CLIENT_ID", None),
+        getattr(config, "CLOUDFLARE_ACCESS_CLIENT_SECRET", None),
     ]
     # requests иногда показывает только путь вебхука, без схемы и хоста.
     if config.WEBHOOK_URL:

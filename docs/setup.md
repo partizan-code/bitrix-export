@@ -59,6 +59,9 @@ ASSEMBLYAI_API_KEY=<assemblyai_key>
 
 Первый параметр обязателен для Bitrix, второй — для AssemblyAI. Вебхук даёт
 доступ в пределах прав пользователя и scopes. Реальные значения не публикуйте.
+Полный шаблон переменных — [.env.example](../.env.example). Для Google Drive
+также нужны реквизиты OAuth Broker, описанные ниже. Окружение процесса имеет
+приоритет над `.env`.
 `PORTAL_URL` для ссылок карточек выводится из вебхука; в коде есть резервный адрес.
 
 ### Google Drive
@@ -83,22 +86,48 @@ ASSEMBLYAI_API_KEY=<assemblyai_key>
 При неполном поиске или цикле пагинации изменений нет. Если архив не найден,
 отправка завершается ошибкой: первый ZIP нужно загрузить от имени пользователя.
 
-1. В проекте Google Cloud сервисного аккаунта включите Google Drive API.
-2. Положите JSON-ключ сервисного аккаунта в `key.json` рядом с `config.py`.
-   Файл уже исключён из Git правилом `*.json`; не публикуйте его.
-3. Дайте `client_email` из ключа доступ редактора к целевой папке и существующему
+1. Используйте существующий Google Connection в OAuth Broker с фактически
+   предоставленным scope `https://www.googleapis.com/auth/drive`.
+   Google Drive API должен быть включён в проекте OAuth Client этого Connection.
+2. Задайте в окружении или `.env` все пять значений из `.env.example`:
+   `OAUTH_BROKER_URL` — внешний HTTPS origin без пути (порт 443 или без порта),
+   `OAUTH_BROKER_CONNECTION_ID` — ID из 32 строчных hex-символов,
+   `OAUTH_BROKER_API_KEY` — ключ с разрешением на этот Connection,
+   `CLOUDFLARE_ACCESS_CLIENT_ID` и `CLOUDFLARE_ACCESS_CLIENT_SECRET` — реквизиты
+   Cloudflare Access Service Token для внешнего API. Секреты не помещайте в URL.
+3. Предоставьте Google-аккаунту Connection доступ к папке и существующему
    архиву базы. Если есть старые дубли, нужны права их удаления;
    для удаления в Shared Drive нужна роль `organizer`.
-4. После обновления зависимостей выполните `mise run setup`.
+   `drive.file` не подходит этому сценарию поиска произвольных существующих
+   архивов по Folder ID и отклоняется до обращения к Drive.
+
+Ключ Service Account `key.json` и настройка `GOOGLE_DRIVE_CREDENTIALS_PATH`
+больше не используются. Существующий файл ключа приложение не читает и не удаляет.
 
 `GOOGLE_DRIVE_ENABLED=True` включает отправку; для отключения задайте `False`.
 `GOOGLE_DRIVE_FOLDER_ID` указывает папку назначения, `GOOGLE_DRIVE_ARCHIVE_NAME`
-задаёт шаблон имени ZIP (по умолчанию `snapshots_{stamp}.zip`),
-`GOOGLE_DRIVE_CREDENTIALS_PATH` — абсолютный путь к ключу (по умолчанию в корне).
+задаёт шаблон имени ZIP (по умолчанию `snapshots_{stamp}.zip`).
 `GOOGLE_DRIVE_TIMEOUT=60` ограничивает ожидание отдельного HTTP-запроса,
 `GOOGLE_DRIVE_MAX_RETRIES=3` — повторы временных ошибок чтения списка и каждой
-части загрузки и удаления старых архивов. Клиент использует scope
-`https://www.googleapis.com/auth/drive` для обновления и удаления файлов.
+части загрузки и удаления старых архивов. Эти же настройки ограничивают запросы
+Broker: не более `1 + GOOGLE_DRIVE_MAX_RETRIES` попыток на получение токена.
+Повторяются транспортные сбои и HTTP 429/500/502/503/504 с задержками 1, 2, 4… с,
+не более 60 с; числовой `Retry-After` учитывается с тем же пределом.
+HTTP 401/403/409, redirects и некорректный ответ не повторяются.
+
+Credentials отправляет `POST /api/v1/connections/{connection_id}/token` без тела
+с заголовками `Authorization: Bearer <api_key>`, `CF-Access-Client-Id`,
+`CF-Access-Client-Secret`. Redirects запрещены; HTTP-ресурс закрывается после
+каждой попытки. Проверяются HTTP 200, JSON, `Bearer`, совпадение Connection ID,
+непустой токен, целый `expires_in` и массив `scopes` с полным `drive`.
+Срок рассчитывается от начала запроса с запасом 30 с; google-auth дополнительно
+обновляет credentials заранее. При истечении токена новый запрос идёт в Broker.
+После Google 401 допускается только один refresh и повтор Drive-запроса:
+Broker может вернуть тот же cached token и не поддерживает force-refresh.
+Refresh token остаётся в Broker; bitrix-export хранит access token только в памяти.
+Реквизиты Broker не передаются в Drive, ответы токена и секреты не логируются.
+[Контракт Broker](https://github.com/partizan-code/oauth-broker/blob/main/docs/API.md),
+[scopes Google Drive](https://developers.google.com/workspace/drive/api/guides/api-specific-auth).
 
 SQLite backup снимает согласованную копию, включая зафиксированные данные WAL;
 ZIP заменяется локально атомарно. Требуется свободное место под копию базы и ZIP.
@@ -125,12 +154,9 @@ Python дополнительно выводит стандартным tracebac
 Итоговые 100% означают подтверждённое Drive завершение запроса; до подтверждения
 процент ограничен 99%. Для ZIP меньше 8 МиБ обычно видны только 0% и 100%.
 
-У сервисного аккаунта нет личной квоты Drive, поэтому интеграция использует
-обновление существующего файла и не вызывает `files.create`.
-Создание отдельного файла в обычном «Моём диске» с текущей авторизацией
-в пользовательском тесте завершилось HTTP 403 `storageQuotaExceeded`.
+Интеграция сохраняет алгоритм обновления существующего файла и не вызывает `files.create`.
 Первый архив должен быть создан пользователем с именем `sqlite3_snapshots.zip`
-или `snapshots_ГГГГ_ММ_ДД ЧЧ-ММ.zip` и доступен сервисному аккаунту.
+или `snapshots_ГГГГ_ММ_ДД ЧЧ-ММ.zip` и доступен Google-аккаунту Connection.
 [Ограничение Google](https://developers.google.com/workspace/drive/api/guides/folder),
 [обновление файла](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update),
 [удаление файла](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/delete),
@@ -161,7 +187,11 @@ ctx = ExportContext()
 file_id = upload_database(
     Path(config.SNAPSHOT_SQLITE_PATH),
     folder / config.GOOGLE_DRIVE_ARCHIVE_NAME.format(stamp=ctx.database_stamp),
-    credentials_path=Path(config.GOOGLE_DRIVE_CREDENTIALS_PATH),
+    broker_url=config.OAUTH_BROKER_URL,
+    connection_id=config.OAUTH_BROKER_CONNECTION_ID,
+    api_key=config.OAUTH_BROKER_API_KEY,
+    cf_access_client_id=config.CLOUDFLARE_ACCESS_CLIENT_ID,
+    cf_access_client_secret=config.CLOUDFLARE_ACCESS_CLIENT_SECRET,
     folder_id=config.GOOGLE_DRIVE_FOLDER_ID,
     timeout=config.GOOGLE_DRIVE_TIMEOUT,
     retries=config.GOOGLE_DRIVE_MAX_RETRIES,
@@ -174,7 +204,7 @@ PY
 here-string: `@'` на отдельной строке, затем код, затем
 `'@ | mise exec -- uv run --no-sync python -B -` на отдельной строке.
 
-Команда использует ключ и настройки из config, вызывает Google Drive API
+Команда использует Broker и настройки из config, вызывает Google Drive API
 и обновляет/переименовывает файл с удалением старых дублей. Bitrix24, AssemblyAI и бот не запускаются;
 state/registry и `progress.json` не обновляются. Прямой вызов функции отправляет
 архив независимо от `GOOGLE_DRIVE_ENABLED`: этот флаг проверяется в `sync.py`.
@@ -190,7 +220,8 @@ ZIP остаётся локально для повторной отправки
 
 Команда ниже проверяет только изменение имени через `files.update`:
 не загружает содержимое, не читает SQLite и не удаляет файлы. Она использует
-рабочий ключ и целевую папку из config. Остановите выгрузку перед проверкой.
+Broker из config и явно заданную `TEST_GOOGLE_DRIVE_FOLDER_ID` из окружения.
+Для приёмки используйте отдельную тестовую папку по инструкции ниже.
 Поиск допускает исходное и тестовое имя; при отсутствии файла, дублях или
 неполной странице переименование не выполняется.
 
@@ -199,20 +230,26 @@ ZIP остаётся локально для повторной отправки
 ```bash
 mise exec -- uv run --no-sync python -B - <<'PY'
 from contextlib import closing
-from pathlib import Path
+import os
 
 import config
 from google_api import create_drive_service
 
 target_name = "sqlite3_snapshots_test.zip"
+folder_id = os.environ["TEST_GOOGLE_DRIVE_FOLDER_ID"]
 
 with closing(create_drive_service(
-    Path(config.GOOGLE_DRIVE_CREDENTIALS_PATH),
-    config.GOOGLE_DRIVE_TIMEOUT,
+    broker_url=config.OAUTH_BROKER_URL,
+    connection_id=config.OAUTH_BROKER_CONNECTION_ID,
+    api_key=config.OAUTH_BROKER_API_KEY,
+    cf_access_client_id=config.CLOUDFLARE_ACCESS_CLIENT_ID,
+    cf_access_client_secret=config.CLOUDFLARE_ACCESS_CLIENT_SECRET,
+    timeout=config.GOOGLE_DRIVE_TIMEOUT,
+    retries=config.GOOGLE_DRIVE_MAX_RETRIES,
 )) as service:
     response = service.files().list(
         q=(
-            f"'{config.GOOGLE_DRIVE_FOLDER_ID}' in parents "
+            f"'{folder_id}' in parents "
             "and trashed = false "
             "and (name = 'sqlite3_snapshots.zip' "
             "or name = 'sqlite3_snapshots_test.zip')"
@@ -249,6 +286,62 @@ PY
 штатный поиск архивов не распознаёт `sqlite3_snapshots_test.zip`.
 Для PowerShell передайте Python-код через here-string, как описано выше.
 
+#### Безопасная проверка OAuth Broker на тестовой папке
+
+Это ручная проверка с реальными запросами; автоматически тесты её не выполняют.
+Не запускайте `sync.py` и не меняйте производственный `config.py`/`.env`.
+
+1. Создайте отдельную пустую папку Drive. Предпочтителен тестовый Google-аккаунт
+   и отдельный Connection с полным `drive`; ключ Broker должен иметь доступ к
+   этому Connection. Ключ не ограничивает Google-токен конкретной папкой.
+2. Вручную загрузите в эту папку синтетический ZIP с именем
+   `sqlite3_snapshots.zip` и запишите его File ID. Для проверки очистки можно
+   добавить второй искусственный ZIP `snapshots_2026_01_01 00-00.zip` и
+   посторонний `keep.txt`. Рабочие архивы не копируйте.
+3. В отдельном процессе задайте пять переменных Broker из `.env.example`
+   и `TEST_GOOGLE_DRIVE_FOLDER_ID` с ID тестовой папки. Пример ниже читает только
+   окружение, не импортирует config и не загружает `.env`.
+4. Выполните код через `mise exec -- uv run --no-sync python -B -`
+   (bash/zsh heredoc или PowerShell here-string, как выше). Он создаёт
+   искусственную SQLite во временном каталоге и заменяет только тестовый архив:
+
+```python
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from google_api import upload_database
+
+with TemporaryDirectory(prefix="drive-acceptance-") as temporary:
+    root = Path(temporary)
+    database = root / "sample.db"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("CREATE TABLE sample (message TEXT)")
+        connection.execute("INSERT INTO sample VALUES ('Тест OAuth Broker')")
+    file_id = upload_database(
+        database,
+        root / "export" / "snapshots_2026_01_02 00-00.zip",
+        broker_url=os.environ["OAUTH_BROKER_URL"],
+        connection_id=os.environ["OAUTH_BROKER_CONNECTION_ID"],
+        api_key=os.environ["OAUTH_BROKER_API_KEY"],
+        cf_access_client_id=os.environ["CLOUDFLARE_ACCESS_CLIENT_ID"],
+        cf_access_client_secret=os.environ["CLOUDFLARE_ACCESS_CLIENT_SECRET"],
+        folder_id=os.environ["TEST_GOOGLE_DRIVE_FOLDER_ID"],
+        timeout=60,
+        retries=3,
+    )
+    print("Подтверждённый File ID:", file_id)
+```
+
+5. Сверьте File ID с записанным: он должен сохраниться. Скачайте тестовый ZIP,
+   проверьте имя БД и строку `Тест OAuth Broker`; имя файла должно измениться,
+   тестовый дубль — удалиться, `keep.txt` — сохраниться. Повторите отправку:
+   новый файл не должен появиться. Проверки refresh/401/ошибок без воздействия
+   на Broker выполняются моками в `test_google_api.py`.
+6. После проверки удалите только созданные тестовые артефакты средствами Drive.
+
 #### Диагностика HTTP 403
 
 `403 Forbidden` означает отказ операции. Drive также возвращает этот код
@@ -257,9 +350,13 @@ PY
 Безопасные логи приложения показывают тип исключения и HTTP-код, поэтому
 одного числа 403 недостаточно для точного диагноза.
 
-Проверьте доступ аккаунта из `client_email` в `key.json` к целевой папке,
+Проверьте доступ Google-аккаунта Connection к целевой папке,
 права обновления архива и удаления старых дублей
-и включение Google Drive API в проекте этого ключа.
+и включение Google Drive API в проекте OAuth Client.
+До этапа «клиент готов» HTTP 401/403 означает отказ Broker/Cloudflare;
+проверьте Service Token, API key и разрешение Connection. HTTP 409 требует
+проверки статуса Connection; `reauthorization_required` устраняется повторной
+авторизацией в Broker, а не циклом повторов в приложении.
 Последний этап лога помогает определить отказавшую операцию:
 
 | Последняя строка этапа | Что проверять |

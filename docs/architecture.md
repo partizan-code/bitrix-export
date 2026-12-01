@@ -17,6 +17,17 @@ state/registry. После успешного обновления SQLite `googl
 После подтверждения загрузки удаляет старые дубли базы; затем записывается итоговый прогресс.
 Сбой отправки не отменяет локальный результат. [Подключение](setup.md#google-drive).
 
+Google Drive авторизуется через `BrokerCredentials` в `google_api.py`.
+Отдельный HTTP-клиент получает access token из внешнего OAuth Broker за
+Cloudflare Access, проверяет контракт/scopes и закрывается после каждой попытки.
+`AuthorizedHttp` отправляет Google только access token; при его истечении
+credentials снова обращается в Broker. После Google 401 разрешено одно обновление
+credentials на запрос, временные отказы Broker имеют ограниченные повторы.
+Refresh token и Google client secret приложение не получает; `key.json` не нужен.
+Токен хранится только в памяти. Секреты Broker берутся из окружения/`.env` и
+маскируются общим логгером. Алгоритм backup/ZIP, пагинация, resumable
+`files.update`, проверка ID и последующая очистка дублей остаются прежними.
+
 Различия в `_ENTITY`: owner_type 2/1, задачи `D_`/`L_`, стадия
 `STAGE_ID`/`STATUS_ID`. Логирование — Loguru с общей настройкой в
 `logging_setup.py`; [состав и уровни логов](operations.md#логирование).

@@ -169,7 +169,11 @@ def make_config(root):
         "GOOGLE_DRIVE_ENABLED": False,
         "GOOGLE_DRIVE_FOLDER_ID": "synthetic-folder",
         "GOOGLE_DRIVE_ARCHIVE_NAME": "snapshots_{stamp}.zip",
-        "GOOGLE_DRIVE_CREDENTIALS_PATH": str(root / "fake-key.json"),
+        "OAUTH_BROKER_URL": "https://broker.example.invalid",
+        "OAUTH_BROKER_CONNECTION_ID": "a" * 32,
+        "OAUTH_BROKER_API_KEY": "synthetic-broker-key",
+        "CLOUDFLARE_ACCESS_CLIENT_ID": "synthetic-cf-id",
+        "CLOUDFLARE_ACCESS_CLIENT_SECRET": "synthetic-cf-secret",
         "GOOGLE_DRIVE_TIMEOUT": 1,
         "GOOGLE_DRIVE_MAX_RETRIES": 0,
         "SNAPSHOT_SQLITE_PATH": str(root / "data" / "sqlite3_snapshots.db"),
@@ -676,6 +680,19 @@ class ExportTests(unittest.TestCase):
         self.cfg.SNAPSHOT_SQLITE_ENABLED = self.cfg.GOOGLE_DRIVE_ENABLED = True
 
         def upload(database, archive, **kwargs):
+            self.assertEqual(
+                kwargs,
+                {
+                    "broker_url": self.cfg.OAUTH_BROKER_URL,
+                    "connection_id": self.cfg.OAUTH_BROKER_CONNECTION_ID,
+                    "api_key": self.cfg.OAUTH_BROKER_API_KEY,
+                    "cf_access_client_id": self.cfg.CLOUDFLARE_ACCESS_CLIENT_ID,
+                    "cf_access_client_secret": self.cfg.CLOUDFLARE_ACCESS_CLIENT_SECRET,
+                    "folder_id": self.cfg.GOOGLE_DRIVE_FOLDER_ID,
+                    "timeout": 1,
+                    "retries": 0,
+                },
+            )
             self.assertTrue(database.is_file())
             self.assertTrue((self.root / "data" / "state.json").is_file())
             with closing(sqlite3.connect(database)) as connection:
@@ -2937,6 +2954,12 @@ class ExportTests(unittest.TestCase):
         setup.log.opt().warning("Ссылка {}; ключ {}; Telegram {}", url, key, bot_token)
         setup.log.warning("Authorization: Bearer unknown-bearer-secret")
         setup.log.warning("Authorization: Basic unknown-basic-secret")
+        broker_secrets = (
+            self.cfg.OAUTH_BROKER_API_KEY,
+            self.cfg.CLOUDFLARE_ACCESS_CLIENT_ID,
+            self.cfg.CLOUDFLARE_ACCESS_CLIENT_SECRET,
+        )
+        setup.log.opt().error("Реквизиты Broker: {}", " ".join(broker_secrets))
 
         def fail():
             private_value = "LOCAL-VALUE-MUST-NOT-BE-LOGGED"
@@ -2967,6 +2990,7 @@ class ExportTests(unittest.TestCase):
                 "another-secret",
                 "path-secret",
                 "LOCAL-VALUE-MUST-NOT-BE-LOGGED",
+                *broker_secrets,
             ):
                 self.assertNotIn(secret, content)
             self.assertIn("[REDACTED]", content)

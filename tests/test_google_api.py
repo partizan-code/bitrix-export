@@ -1,12 +1,14 @@
-"""Проверки ZIP SQLite и Google Drive на временных данных, без ключа и сети."""
+"""Проверки ZIP, OAuth Broker и Drive на временных данных без секретов и сети."""
 
 import importlib.util
 import io
+import json
 import sqlite3
 import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -14,6 +16,14 @@ from zipfile import ZIP_DEFLATED, ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import google_api
+
+BROKER_OPTIONS = {
+    "broker_url": "https://broker.example.invalid",
+    "connection_id": "a" * 32,
+    "api_key": "synthetic-api-key",
+    "cf_access_client_id": "synthetic-cf-id",
+    "cf_access_client_secret": "synthetic-cf-secret",
+}
 
 
 class GoogleDriveTests(unittest.TestCase):
@@ -33,13 +43,6 @@ class GoogleDriveTests(unittest.TestCase):
             self.stack.enter_context(
                 patch(target, side_effect=AssertionError("Сеть запрещена"))
             )
-        self.credentials = self.stack.enter_context(
-            patch.object(
-                google_api.Credentials,
-                "from_service_account_file",
-                side_effect=AssertionError("Чтение ключа запрещено"),
-            )
-        )
         self.service = Mock()
         self.files = self.service.files.return_value
         self.files.list.return_value.execute.return_value = {
@@ -136,23 +139,22 @@ class GoogleDriveTests(unittest.TestCase):
         self.assertFalse(list(self.archive.parent.glob(".drive-*")))
 
     def test_service_uses_write_scope_and_timeout_without_network(self):
-        self.credentials.side_effect = None
         with (
+            patch.object(google_api.BrokerCredentials, "refresh") as refresh,
             patch.object(google_api.httplib2, "Http") as http,
             patch.object(google_api, "AuthorizedHttp") as authorized,
             patch.object(google_api, "build") as build,
         ):
             self.assertIs(
-                google_api.create_drive_service(self.root / "fake.json", 12),
+                google_api.create_drive_service(**BROKER_OPTIONS, timeout=12),
                 build.return_value,
             )
-        self.credentials.assert_called_once_with(
-            str(self.root / "fake.json"),
-            scopes=["https://www.googleapis.com/auth/drive"],
-        )
+        refresh.assert_called_once_with(None)
         http.assert_called_once_with(timeout=12)
+        credentials = authorized.call_args.args[0]
+        self.assertIsInstance(credentials, google_api.BrokerCredentials)
         authorized.assert_called_once_with(
-            self.credentials.return_value, http=http.return_value
+            credentials, http=http.return_value, max_refresh_attempts=1
         )
         build.assert_called_once_with(
             "drive", "v3", http=authorized.return_value, cache_discovery=False
@@ -311,12 +313,13 @@ class GoogleDriveTests(unittest.TestCase):
         }
         for outcome in (
             OSError("upload failed"),
+            google_api.BrokerError("OAuth Broker: отказ выдачи токена", 409),
             (None, {}),
             (None, {"id": "unexpected-id"}),
         ):
             with self.subTest(outcome=outcome):
                 self.files.update.return_value.next_chunk.side_effect = [outcome]
-                with self.assertRaises((OSError, ValueError)):
+                with self.assertRaises((OSError, ValueError, google_api.BrokerError)):
                     google_api.replace_archive(self.service, self.archive, "folder")
                 self.files.delete.assert_not_called()
 
@@ -336,7 +339,7 @@ class GoogleDriveTests(unittest.TestCase):
             google_api.upload_database(
                 self.database,
                 self.archive,
-                credentials_path=self.root / "fake.json",
+                **BROKER_OPTIONS,
                 folder_id="folder",
             )
         self.assertEqual(self.files.delete.call_args.kwargs["fileId"], "dated")
@@ -357,7 +360,7 @@ class GoogleDriveTests(unittest.TestCase):
             google_api.upload_database(
                 self.database,
                 self.archive,
-                credentials_path=self.root / "fake.json",
+                **BROKER_OPTIONS,
                 folder_id="folder",
             )
         self.service.close.assert_called_once_with()
@@ -392,13 +395,293 @@ class GoogleDriveTests(unittest.TestCase):
             google_api.upload_database(
                 self.database,
                 self.archive,
-                credentials_path=self.root / "fake.json",
+                **BROKER_OPTIONS,
                 folder_id="folder",
             )
         messages = self.logs.getvalue()
         self.assertIn("прервана: OSError (HTTP 403)", messages)
         self.assertNotIn("private-token", messages)
         self.assertNotIn("example.invalid", messages)
+
+
+class BrokerCredentialsTests(unittest.TestCase):
+    """Проверить внешний контракт Broker и refresh через настоящий адаптер Google."""
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        for target in ("socket.socket.connect", "socket.getaddrinfo"):
+            self.stack.enter_context(
+                patch(target, side_effect=AssertionError("Сеть запрещена"))
+            )
+        self.http_class = self.stack.enter_context(
+            patch.object(google_api.httplib2, "Http")
+        )
+        self.http = self.http_class.return_value
+        self.sleep = self.stack.enter_context(patch.object(google_api.time, "sleep"))
+        self.http.request.return_value = self.response()
+        self.credentials = google_api.BrokerCredentials(
+            **BROKER_OPTIONS, timeout=12, retries=2
+        )
+        self.logs = io.StringIO()
+        sink = google_api.log.add(self.logs, format="{message}")
+        self.addCleanup(google_api.log.remove, sink)
+
+    def response(self, status=200, **changes):
+        data = {
+            "access_token": "synthetic-google-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "connection_id": BROKER_OPTIONS["connection_id"],
+            "scopes": ["openid", "email", *google_api.SCOPES],
+        }
+        data.update(changes)
+        return google_api.httplib2.Response({"status": str(status)}), json.dumps(
+            data
+        ).encode()
+
+    def test_token_request_headers_timeout_expiry_and_resource_closure(self):
+        before = datetime.now(UTC).replace(tzinfo=None)
+        self.credentials.refresh(
+            Mock(side_effect=AssertionError("Google OAuth запрещён"))
+        )
+        self.http_class.assert_called_once_with(timeout=12)
+        self.http.request.assert_called_once_with(
+            "https://broker.example.invalid/api/v1/connections/" + "a" * 32 + "/token",
+            method="POST",
+            headers={
+                "Authorization": "Bearer synthetic-api-key",
+                "CF-Access-Client-Id": "synthetic-cf-id",
+                "CF-Access-Client-Secret": "synthetic-cf-secret",
+            },
+        )
+        self.assertFalse(self.http.follow_redirects)
+        self.assertEqual(self.credentials.token, "synthetic-google-token")
+        self.assertGreaterEqual(
+            self.credentials.expiry, before + timedelta(seconds=3570)
+        )
+        self.assertTrue(self.credentials.valid)
+        self.http.close.assert_called_once_with()
+        self.sleep.assert_not_called()
+
+    def test_scope_and_malformed_contract_are_rejected_without_retry(self):
+        invalid = [
+            {"scopes": ["https://www.googleapis.com/auth/drive.file"]},
+            {"scopes": ["https://www.googleapis.com/auth/drive.readonly"]},
+            {"scopes": google_api.SCOPES[0]},
+            {"scopes": [google_api.SCOPES[0], {}]},
+            {"scopes": []},
+            {"access_token": ""},
+            {"access_token": "token\r\nsecret"},
+            {"access_token": None},
+            {"token_type": "Basic"},
+            {"connection_id": "b" * 32},
+            {"expires_in": "3600"},
+            {"expires_in": True},
+            {"expires_in": -1},
+            {"expires_in": 30},
+            {"expires_in": 10**30},
+        ]
+        responses = [self.response(**changes) for changes in invalid]
+        responses.extend(
+            (google_api.httplib2.Response({"status": "200"}), content)
+            for content in (
+                b"<html>private-token</html>",
+                b"[]",
+                b"null",
+                b"{}",
+                b"\xff",
+            )
+        )
+        for response in responses:
+            with self.subTest(response=response):
+                self.http.reset_mock()
+                self.http.request.return_value = response
+                with self.assertRaises(google_api.BrokerError):
+                    self.credentials.refresh(None)
+                self.http.request.assert_called_once()
+                self.http.close.assert_called_once_with()
+                self.assertIsNone(self.credentials.token)
+                self.assertIsNone(self.credentials.expiry)
+        self.sleep.assert_not_called()
+
+    def test_request_duration_is_deducted_from_lifetime(self):
+        started = datetime.now(UTC).replace(tzinfo=None)
+        _, content = self.response(expires_in=60)
+        with self.assertRaises(google_api.BrokerError):
+            self.credentials._accept_token(content, started - timedelta(seconds=31))
+
+    def test_token_is_reused_and_expired_credentials_refresh_through_broker(self):
+        headers = {}
+        request = Mock(side_effect=AssertionError("Google OAuth запрещён"))
+        self.credentials.before_request(
+            request, "GET", "https://www.googleapis.com/drive/v3/files", headers
+        )
+        self.assertEqual(headers["authorization"], "Bearer synthetic-google-token")
+        self.credentials.before_request(request, "GET", "unused", {})
+        self.assertEqual(self.http.request.call_count, 1)
+        self.credentials.expiry = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            seconds=1
+        )
+        self.http.request.return_value = self.response(access_token="replacement-token")
+        self.credentials.before_request(request, "GET", "unused", headers)
+        self.assertEqual(headers["authorization"], "Bearer replacement-token")
+        self.assertEqual(self.http.request.call_count, 2)
+        self.assertEqual(self.http.close.call_count, 2)
+        request.assert_not_called()
+
+    def test_permanent_http_errors_and_redirects_do_not_retry(self):
+        for status in (301, 302, 307, 400, 401, 403, 404, 409):
+            with self.subTest(status=status):
+                self.http.reset_mock()
+                self.http.request.return_value = self.response(status)
+                with self.assertRaises(google_api.BrokerError) as raised:
+                    self.credentials.refresh(None)
+                self.assertEqual(raised.exception.status, status)
+                self.http.request.assert_called_once()
+                self.http.close.assert_called_once_with()
+        self.sleep.assert_not_called()
+
+    def test_transient_http_errors_retry_with_limit_and_close_each_resource(self):
+        for status in (429, 500, 502, 503, 504):
+            with self.subTest(status=status):
+                self.http.reset_mock()
+                self.sleep.reset_mock()
+                self.http.request.return_value = self.response(status)
+                with self.assertRaises(google_api.BrokerError) as raised:
+                    self.credentials.refresh(None)
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(self.http.request.call_count, 3)
+                self.assertEqual(self.http.close.call_count, 3)
+                self.assertEqual(
+                    [call.args[0] for call in self.sleep.call_args_list], [1, 2]
+                )
+
+    def test_retry_after_is_respected_bounded_and_can_recover(self):
+        for value, expected in (("60", 60), ("99999", 60), ("invalid", 1)):
+            with self.subTest(value=value):
+                self.sleep.reset_mock()
+                response, content = self.response(429)
+                response["retry-after"] = value
+                self.http.request.side_effect = [(response, content), self.response()]
+                self.credentials.refresh(None)
+                self.sleep.assert_called_once_with(expected)
+                self.assertTrue(self.credentials.valid)
+
+    def test_timeout_and_network_errors_are_bounded_and_sanitized(self):
+        for error in (TimeoutError, OSError, google_api.httplib2.ServerNotFoundError):
+            with self.subTest(error=error):
+                self.http.reset_mock()
+                self.http.request.side_effect = error("synthetic-cf-secret")
+                with self.assertRaises(google_api.BrokerError) as raised:
+                    self.credentials.refresh(None)
+                self.assertEqual(self.http.request.call_count, 3)
+                self.assertEqual(self.http.close.call_count, 3)
+                self.assertNotIn("synthetic-cf-secret", str(raised.exception))
+                self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_zero_retries_and_retry_after_failed_refresh(self):
+        credentials = google_api.BrokerCredentials(**BROKER_OPTIONS, retries=0)
+        self.http.request.side_effect = [TimeoutError("secret"), self.response()]
+        with self.assertRaises(google_api.BrokerError):
+            credentials.refresh(None)
+        credentials.refresh(None)
+        self.assertTrue(credentials.valid)
+        self.assertEqual(self.http.request.call_count, 2)
+        self.sleep.assert_not_called()
+
+    def test_google_401_has_only_one_refresh_even_if_broker_returns_cached_token(self):
+        with patch.object(google_api, "build") as build:
+            google_api.create_drive_service(**BROKER_OPTIONS, retries=0)
+        authorized = build.call_args.kwargs["http"]
+        drive_http = Mock()
+        drive_http.request.return_value = self.response(401)
+        authorized.http = drive_http
+        response, _ = authorized.request("https://www.googleapis.com/drive/v3/files")
+        self.assertEqual(response.status, 401)
+        self.assertEqual(self.http.request.call_count, 2)
+        self.assertEqual(drive_http.request.call_count, 2)
+        for call in drive_http.request.call_args_list:
+            self.assertEqual(
+                call.kwargs["headers"]["authorization"], "Bearer synthetic-google-token"
+            )
+            self.assertNotIn("CF-Access-Client-Secret", call.kwargs["headers"])
+            self.assertNotIn("synthetic-api-key", str(call))
+        authorized.close()
+        drive_http.close.assert_called_once_with()
+
+    def test_build_failure_closes_drive_http(self):
+        with (
+            patch.object(google_api, "build", side_effect=RuntimeError("build failed")),
+            self.assertRaises(RuntimeError),
+        ):
+            google_api.create_drive_service(**BROKER_OPTIONS)
+        self.assertEqual(self.http.close.call_count, 2)
+
+    def test_invalid_scope_prevents_drive_client_creation(self):
+        self.http.request.return_value = self.response(scopes=[])
+        with (
+            patch.object(google_api, "build") as build,
+            self.assertRaises(google_api.BrokerError),
+        ):
+            google_api.create_drive_service(**BROKER_OPTIONS)
+        build.assert_not_called()
+        self.http.close.assert_called_once_with()
+
+    def test_configuration_rejects_missing_secrets_insecure_origin_and_invalid_limits(
+        self,
+    ):
+        for changes in (
+            {"broker_url": "http://broker.example.invalid"},
+            {"broker_url": "https://user:secret@broker.example.invalid"},
+            {"broker_url": "https://broker.example.invalid/path"},
+            {"broker_url": "https://broker.example.invalid?secret=key"},
+            {"broker_url": "https://broker.example.invalid#secret"},
+            {"broker_url": "https://broker.example.invalid:invalid"},
+            {"broker_url": "https://broker.example.invalid\n"},
+            {"connection_id": "../other"},
+            {"api_key": ""},
+            {"cf_access_client_id": ""},
+            {"cf_access_client_secret": ""},
+            {"api_key": "key\r\nheader:secret"},
+            {"timeout": 0},
+            {"timeout": True},
+            {"retries": -1},
+            {"retries": True},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                google_api.BrokerCredentials(**(BROKER_OPTIONS | changes))
+        self.http_class.assert_not_called()
+
+    def test_broker_error_logs_never_contain_headers_body_tokens_or_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database, archive = root / "source.db", root / "export" / "snapshot.zip"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute("CREATE TABLE sample (id INTEGER)")
+            for response in (
+                self.response(403, access_token="private-response-token"),
+                self.response(access_token="private-response-token", scopes=[]),
+                (
+                    google_api.httplib2.Response({"status": "200"}),
+                    b"synthetic-cf-secret",
+                ),
+            ):
+                self.http.request.return_value = response
+                with self.assertRaises(google_api.BrokerError) as raised:
+                    google_api.upload_database(
+                        database, archive, folder_id="folder", **BROKER_OPTIONS
+                    )
+                try:
+                    raise raised.exception
+                except google_api.BrokerError:
+                    google_api.log.exception("Безопасная ошибка авторизации")
+                self.assertTrue(archive.is_file())
+                self.assertTrue(database.is_file())
+        messages = self.logs.getvalue()
+        for value in (*BROKER_OPTIONS.values(), "private-response-token"):
+            self.assertNotIn(value, messages)
+        self.assertIn("BrokerError (HTTP 403)", messages)
 
 
 if __name__ == "__main__":

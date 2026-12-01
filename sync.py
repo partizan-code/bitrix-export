@@ -956,7 +956,11 @@ def _main():
                     Path(config.EXPORT_DIR)
                     / "database"
                     / config.GOOGLE_DRIVE_ARCHIVE_NAME.format(stamp=ctx.database_stamp),
-                    credentials_path=Path(config.GOOGLE_DRIVE_CREDENTIALS_PATH),
+                    broker_url=config.OAUTH_BROKER_URL,
+                    connection_id=config.OAUTH_BROKER_CONNECTION_ID,
+                    api_key=config.OAUTH_BROKER_API_KEY,
+                    cf_access_client_id=config.CLOUDFLARE_ACCESS_CLIENT_ID,
+                    cf_access_client_secret=config.CLOUDFLARE_ACCESS_CLIENT_SECRET,
                     folder_id=config.GOOGLE_DRIVE_FOLDER_ID,
                     timeout=config.GOOGLE_DRIVE_TIMEOUT,
                     retries=config.GOOGLE_DRIVE_MAX_RETRIES,
@@ -964,7 +968,9 @@ def _main():
         except Exception as error:  # noqa: BLE001 — локальная выгрузка уже сохранена
             drive_result = {"google_drive_status": "error"}
             # Текст Google-ошибки может содержать ключи и авторизованные URL.
-            status = getattr(getattr(error, "resp", None), "status", None)
+            status = getattr(error, "status", None) or getattr(
+                getattr(error, "resp", None), "status", None
+            )
             log.error(
                 "Не удалось загрузить SQLite на Google Drive: {} (HTTP {})",
                 type(error).__name__,
