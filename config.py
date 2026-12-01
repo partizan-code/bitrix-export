@@ -113,6 +113,11 @@ INCREMENTAL_OVERLAP_HOURS = 24  # перекрытие окна изменени
 # True: переобрабатывать изменившиеся. Без store или при старой схеме — заново.
 REEXPORT_CLOSED_ON_CHANGE = False
 
+# Ежедневное расписание выгрузки внутри Telegram-бота
+EXPORT_SCHEDULE_HOUR = 21  # ежедневный запуск внутри Telegram-бота
+EXPORT_SCHEDULE_MINUTE = 0
+EXPORT_SCHEDULE_TZ = "Europe/Minsk"  # не зависит от часового пояса сервера
+
 # Формат снимка и имена файлов
 SCHEMA_VERSION = 2  # версия схемы в именах файлов и manifest
 SNAPSHOT_TZ = "Europe/Minsk"  # единое время для manifest, карточек и ZIP

@@ -7,12 +7,14 @@ import tempfile
 import types
 import unittest
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 
 class BotTests(unittest.TestCase):
-    """Проверить атомарный PID-файл и защиту от одновременных нажатий."""
+    """Проверить PID-файл, ручной запуск и ежедневное расписание."""
 
     def setUp(self):
         self.stack = ExitStack()
@@ -23,6 +25,9 @@ class BotTests(unittest.TestCase):
         )
         cfg = types.ModuleType("config")
         cfg.DATA_DIR = cfg.EXPORT_DIR = str(self.root)
+        cfg.EXPORT_SCHEDULE_HOUR = 21
+        cfg.EXPORT_SCHEDULE_MINUTE = 0
+        cfg.EXPORT_SCHEDULE_TZ = "Europe/Minsk"
         logging = types.ModuleType("logging_setup")
         logging.log = Mock()
         logging.run_cli = Mock()
@@ -74,6 +79,134 @@ class BotTests(unittest.TestCase):
         )
         self.bot = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.bot)
+
+    def finish(self, coroutine):
+        """Выполнить корутину с немедленными моками без сетевого event loop."""
+        try:
+            with self.assertRaises(StopIteration):
+                coroutine.send(None)
+        finally:
+            coroutine.close()
+
+    async def inline_thread(self, function, *args):
+        """Проверить общую блокировку перед запуском подменённого потока."""
+        self.assertTrue(self.bot.START_LOCK.locked())
+        return function(*args)
+
+    def test_schedule_skips_busy_export_and_can_run_next_day(self):
+        telegram = Mock(send_message=AsyncMock())
+        with (
+            patch.object(self.bot, "running_pid", side_effect=[123, None]),
+            patch.object(self.bot, "start_sync", return_value=self.process) as start,
+            patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
+            patch.object(self.bot, "monitor", new_callable=AsyncMock) as monitor,
+        ):
+            self.finish(self.bot.scheduled_run(telegram))
+            start.assert_not_called()
+            telegram.send_message.assert_not_awaited()
+            monitor.assert_not_awaited()
+            self.finish(self.bot.scheduled_run(telegram))
+        start.assert_called_once_with()
+        monitor.assert_awaited_once_with(
+            [telegram.send_message.return_value], self.process
+        )
+
+    def test_schedule_skips_workspace_lock(self):
+        lock = self.root / "workspace.lock"
+        lock.write_text("busy", encoding="utf-8")
+        with (
+            patch.object(self.bot, "running_pid", return_value=None),
+            patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
+        ):
+            self.finish(self.bot.scheduled_run(Mock()))
+        self.popen.assert_not_called()
+        self.assertEqual(lock.read_text(encoding="utf-8"), "busy")
+
+    def test_schedule_does_not_wait_for_manual_start(self):
+        self.finish(self.bot.START_LOCK.acquire())
+        try:
+            with patch.object(self.bot, "running_pid") as running:
+                self.finish(self.bot.scheduled_run(Mock()))
+            running.assert_not_called()
+            self.popen.assert_not_called()
+            self.assertTrue(self.bot.START_LOCK.locked())
+        finally:
+            self.bot.START_LOCK.release()
+
+    def test_schedule_notifies_all_chats_despite_telegram_failure(self):
+        message = Mock()
+        telegram = Mock(
+            send_message=AsyncMock(
+                side_effect=[self.bot.TelegramAPIError("Недоступно"), message]
+            )
+        )
+        with (
+            patch.object(self.bot, "ALLOWED", {7, 8}),
+            patch.object(self.bot, "running_pid", return_value=None),
+            patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
+            patch.object(self.bot, "monitor", new_callable=AsyncMock) as monitor,
+        ):
+            self.finish(self.bot.scheduled_run(telegram))
+        self.popen.assert_called_once()
+        self.assertEqual(
+            [call.args[0] for call in telegram.send_message.await_args_list], [7, 8]
+        )
+        monitor.assert_awaited_once_with([message], self.process)
+
+    def test_manual_start_is_blocked_after_scheduled_start(self):
+        query = types.SimpleNamespace(
+            answer=AsyncMock(),
+            message=types.SimpleNamespace(
+                chat=types.SimpleNamespace(id=7), edit_text=AsyncMock()
+            ),
+        )
+        with (
+            patch.object(self.bot, "running_pid", side_effect=[None, 123]),
+            patch.object(self.bot.asyncio, "to_thread", side_effect=self.inline_thread),
+            patch.object(self.bot, "monitor", new_callable=AsyncMock),
+        ):
+            self.finish(self.bot.scheduled_run(Mock(send_message=AsyncMock())))
+            self.finish(self.bot.on_run(query))
+        self.popen.assert_called_once()
+        self.assertIn("уже идёт", query.message.edit_text.call_args.args[0])
+
+    def test_daily_schedule_and_shutdown_on_polling_failure(self):
+        scheduler = self.bot.AsyncIOScheduler(timezone="Europe/Minsk")
+        telegram = Mock()
+        with (
+            patch.object(self.bot, "AsyncIOScheduler", return_value=scheduler),
+            patch.object(scheduler, "start") as start,
+            patch.object(scheduler, "shutdown") as shutdown,
+            patch.object(
+                self.bot.dp,
+                "start_polling",
+                AsyncMock(side_effect=RuntimeError("poll")),
+            ),
+            self.assertRaisesRegex(RuntimeError, "poll"),
+        ):
+            self.finish(self.bot.run_bot(telegram))
+        start.assert_called_once_with()
+        shutdown.assert_called_once_with(wait=False)
+        job = scheduler.get_job("daily_export")
+        self.assertIs(job.func, self.bot.scheduled_run)
+        self.assertEqual(job.args, (telegram,))
+        self.assertEqual(job.max_instances, 1)
+        self.assertTrue(job.coalesce)
+        self.assertEqual(job.misfire_grace_time, 60)
+        tz = ZoneInfo("Europe/Minsk")
+        for day, hour, minute, expected_day in ((1, 20, 59, 1), (1, 21, 1, 2)):
+            now = datetime(2026, 12, day, hour, minute, tzinfo=tz)
+            self.assertEqual(
+                job.trigger.get_next_fire_time(None, now),
+                datetime(2026, 12, expected_day, 21, tzinfo=tz),
+            )
+
+    def test_monitor_cleans_lock_even_without_available_chats(self):
+        Path(self.bot.LOCK).write_text("123", encoding="utf-8")
+        self.process.poll.return_value = 0
+        self.process.returncode = 0
+        self.finish(self.bot.monitor([], self.process))
+        self.assertFalse(Path(self.bot.LOCK).exists())
 
     def test_google_drive_result_is_visible_in_final_message(self):
         for status, expected in (

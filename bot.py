@@ -2,10 +2,11 @@
 Одна кнопка «▶️ Запустить выгрузку»:
   - запускает sync.py подпроцессом;
   - повторный запуск во время работы запрещён (lock-файл с PID);
-  - раз в 30 сек обновляет сообщение с прогрессом
+  - раз в 5 сек проверяет прогресс и обновляет сообщение
     (читает data/progress.json, который пишет sync.py);
   - по завершении присылает ZIP-архив снимка (если <= ~45 МБ,
     иначе — путь на сервере).
+Ежедневный запуск через APScheduler: занятый прогон пропускается до завтра.
 """
 
 import asyncio
@@ -26,6 +27,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 import config  # загружает .env / .env.dev и даёт пути DATA_DIR/EXPORT_DIR
 from logging_setup import log, run_cli
@@ -156,17 +158,18 @@ def fmt_done(p, returncode):
 
 
 # ------------------------------------------------------------------ мониторинг
-async def monitor(msg: Message, proc: subprocess.Popen):
-    """Обновляет сообщение с прогрессом, пока sync.py работает."""
+async def monitor(messages: list[Message], proc: subprocess.Popen) -> None:
+    """Обновлять прогресс и отправлять результат в чаты запуска."""
     last_text = ""
     while proc.poll() is None:
         text = fmt_progress(read_progress())
         if text != last_text:
-            try:
-                await msg.edit_text(text)
-                last_text = text
-            except TelegramAPIError as e:
-                log.debug("edit progress: {}", e)
+            for msg in messages:
+                try:
+                    await msg.edit_text(text)
+                except TelegramAPIError as e:
+                    log.debug("edit progress: {}", e)
+            last_text = text
         await asyncio.sleep(POLL_SEC)
 
     if proc.returncode:
@@ -180,9 +183,18 @@ async def monitor(msg: Message, proc: subprocess.Popen):
         pass
 
     p = read_progress()
+    for msg in messages:
+        try:
+            await send_result(msg, p, proc.returncode)
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить результат выгрузки: {}", e)
+
+
+async def send_result(msg: Message, progress: dict | None, returncode: int) -> None:
+    """Отправить итог и архив в один чат."""
     try:
         await msg.edit_text(
-            fmt_done(p, proc.returncode), parse_mode="HTML", reply_markup=KB
+            fmt_done(progress, returncode), parse_mode="HTML", reply_markup=KB
         )
     except TelegramAPIError as e:
         log.debug("edit done: {}", e)
@@ -203,6 +215,57 @@ async def monitor(msg: Message, proc: subprocess.Popen):
             f"Заберите с сервера:\n<code>{escape(zpath)}</code>",
             parse_mode="HTML",
         )
+
+
+async def scheduled_run(bot: Bot) -> None:
+    """Пропустить занятый запуск без ожидания и повторов в течение дня."""
+    if START_LOCK.locked():
+        log.info("Выгрузка по расписанию пропущена: выполняется запуск выгрузки")
+        return
+    async with START_LOCK:
+        pid = await asyncio.to_thread(running_pid)
+        if pid or os.path.exists(os.path.join(config.DATA_DIR, "workspace.lock")):
+            log.info("Выгрузка по расписанию пропущена: рабочий каталог занят")
+            return
+        proc = await asyncio.to_thread(start_sync)
+    log.info("sync.py запущен по расписанию, PID {}", proc.pid)
+    messages = []
+    for chat_id in sorted(ALLOWED):
+        try:
+            messages.append(
+                await bot.send_message(chat_id, "🕘 Выгрузка запущена по расписанию…")
+            )
+        except TelegramAPIError as e:
+            log.warning("Не удалось уведомить чат {}: {}", chat_id, e)
+    await monitor(messages, proc)
+
+
+async def run_bot(bot: Bot) -> None:
+    """Запустить polling и ежедневное задание в одном цикле asyncio."""
+    scheduler = AsyncIOScheduler(timezone=config.EXPORT_SCHEDULE_TZ)
+    scheduler.add_job(
+        scheduled_run,
+        "cron",
+        hour=config.EXPORT_SCHEDULE_HOUR,
+        minute=config.EXPORT_SCHEDULE_MINUTE,
+        second=0,
+        args=[bot],
+        id="daily_export",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=60,
+    )
+    scheduler.start()
+    log.info(
+        "Ежедневная выгрузка: {:02d}:{:02d} ({})",
+        config.EXPORT_SCHEDULE_HOUR,
+        config.EXPORT_SCHEDULE_MINUTE,
+        config.EXPORT_SCHEDULE_TZ,
+    )
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
 
 
 # ------------------------------------------------------------------ handlers
@@ -239,8 +302,12 @@ async def on_run(q: CallbackQuery):
         proc = await asyncio.to_thread(start_sync)
     log.info("sync.py запущен из бота, PID {}", proc.pid)
 
-    msg = await q.message.edit_text("🚀 Выгрузка запущена…")
-    asyncio.create_task(monitor(msg, proc))
+    messages = []
+    try:
+        messages.append(await q.message.edit_text("🚀 Выгрузка запущена…"))
+    except TelegramAPIError as e:
+        log.warning("Не удалось уведомить о запуске выгрузки: {}", e)
+    asyncio.create_task(monitor(messages, proc))
 
 
 # ------------------------------------------------------------------ main
@@ -258,7 +325,7 @@ def main():
         )
     bot = Bot(TOKEN)
     log.info("Бот запущен: разрешённых чатов {}", len(ALLOWED))
-    asyncio.run(dp.start_polling(bot))
+    asyncio.run(run_bot(bot))
 
 
 if __name__ == "__main__":
