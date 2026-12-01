@@ -9,7 +9,7 @@
     сделки и лиды -> история стадий/статусов -> звонки (записи, транскрипции)
     -> чаты открытых линий -> комментарии/письма/задачи -> нормализация
     -> export/snapshot/{Сделки,Лиды}/{Активные,Завершенные,Технические}/*.md
-    -> manifest.json -> ZIP «LEXS выгрузка из Битрикс24 на дату ....zip»
+    -> manifest.json -> ZIP «LEXS_выгрузка_из_Битрикс24_на_дату_....zip»
     -> накопительная SQLite -> ZIP базы -> замена архива базы на Google Drive
     -> добавление ZIP карточек новым файлом на Google Drive
 
@@ -994,7 +994,7 @@ def _main():
         )
         try:
             with measure("stage.google_drive_snapshot"):
-                file_id = google_api.upload_snapshot(
+                file_id, zpath = google_api.upload_snapshot(
                     Path(zpath),
                     broker_url=config.OAUTH_BROKER_URL,
                     connection_id=config.OAUTH_BROKER_CONNECTION_ID,
@@ -1002,6 +1002,7 @@ def _main():
                     cf_access_client_id=config.CLOUDFLARE_ACCESS_CLIENT_ID,
                     cf_access_client_secret=config.CLOUDFLARE_ACCESS_CLIENT_SECRET,
                     folder_id=config.GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID,
+                    index_prefix=config.ZIP_INDEX_PREFIX,
                     timeout=config.GOOGLE_DRIVE_TIMEOUT,
                     retries=config.GOOGLE_DRIVE_MAX_RETRIES,
                 )

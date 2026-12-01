@@ -70,7 +70,7 @@ ASSEMBLYAI_API_KEY=<assemblyai_key>
 #### ZIP карточек: новый файл после каждой выгрузки
 
 После завершения локальной выгрузки готовый ZIP вида
-`LEXS выгрузка из Битрикс24 на дату 2026-12-01 11-48.zip` автоматически
+`LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip` автоматически
 добавляется в папку `1y3h39SwSVNTc1XyEKxMnRAYPkdUnrPI-`.
 В [config.py](../config.py) это включено через
 `GOOGLE_DRIVE_SNAPSHOT_ENABLED=True`; папка задаётся
@@ -78,11 +78,14 @@ ASSEMBLYAI_API_KEY=<assemblyai_key>
 `GOOGLE_DRIVE_SNAPSHOT_ENABLED=False`.
 
 Используются те же реквизиты OAuth Broker, тайм-аут и повторы, что описаны ниже.
-Google-аккаунту Connection нужны права добавления файлов в эту папку и
+Google-аккаунту Connection нужны права просмотра списка и добавления файлов в эту папку и
 свободное место на Google Drive. Метод
 [`files.create`](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/create)
-создаёт отдельный файл с исходным именем, даже если одноимённый ZIP уже существует;
-существующие файлы не обновляются и не удаляются. Первый архив заранее создавать
+создаёт отдельный файл со следующим индексом из списка ZIP целевой папки.
+Например, после `0031` архив получает имя
+`05.0002.0002.0001.0032 LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip`.
+Правила нумерации и локального имени — в [описании формата](data.md#файлы-результата).
+Существующие файлы не обновляются и не удаляются. Первый архив заранее создавать
 не требуется. Загрузка идёт частями по 8 МиБ.
 
 Этап независим от `SNAPSHOT_SQLITE_ENABLED` и `GOOGLE_DRIVE_ENABLED`:
@@ -497,7 +500,7 @@ store, новый snapshot и возможный ZIP. Это не изолиро
 | `SCHEMA_VERSION`, `SNAPSHOT_TZ`, `MAKE_SNAPSHOT_ZIP` | Схема 2, `Europe/Minsk`, ZIP включён |
 | `SNAPSHOT_SQLITE_ENABLED`, `SNAPSHOT_SQLITE_PATH` | После сборки ZIP сохранять конечные карточки в накопительную БД; включено, путь `data/sqlite3_snapshots.db` |
 | `GOOGLE_DRIVE_*` | Архивирование SQLite, обновление/переименование файла и удаление старых дублей; включено. [Доступ и настройки](#google-drive) |
-| `FILE_BRAND`, `DEAL_COUNTRY_BY_CATEGORY`, `ZIP_NAME_TEMPLATE` | Бренд, соответствие ID воронки и страны сделки, имя архива; [правила страны](data.md#файлы-результата) |
+| `FILE_BRAND`, `DEAL_COUNTRY_BY_CATEGORY`, `ZIP_NAME_TEMPLATE`, `ZIP_INDEX_PREFIX` | Бренд, соответствие ID воронки и страны сделки, имя архива и префикс нумерации; [форматы](data.md#файлы-результата) |
 | `REQUEST_PAUSE`, `MAX_RETRIES`, `REQUEST_TIMEOUT` | Пауза 0,2 с, 5 попыток, тайм-аут 60 с |
 | `DATA_DIR`, `RAW_DIR`, `AUDIO_DIR`, `TRANSCRIPTS_DIR`, `EXPORT_DIR` | Пути через `os.path` относительно каталога проекта |
 | `DEBUG_LOG_PATH`, `ERROR_LOG_PATH` | `debug.log` и `error.log` в корне проекта, независимо от текущего каталога запуска |

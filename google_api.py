@@ -307,7 +307,56 @@ def replace_archive(
     return file_id
 
 
-def add_archive(service, archive_path: Path, folder_id: str, retries: int = 3) -> str:
+def next_archive_name(
+    service, folder_id: str, archive_name: str, index_prefix: str, retries: int = 3
+) -> str:
+    """Найти максимальный индекс ZIP во всей папке и сформировать следующий."""
+    if not folder_id.strip() or not re.fullmatch(r"(?:[0-9]+\.)+", index_prefix):
+        raise ValueError("Задайте папку Drive и числовой префикс индекса с точкой")
+    pattern = re.compile(re.escape(index_prefix) + r"([0-9]{4,}) .+\.zip")
+    query = (
+        f"'{_query_literal(folder_id)}' in parents and trashed = false "
+        f"and name contains '{_query_literal(index_prefix)}' "
+        "and mimeType != 'application/vnd.google-apps.folder'"
+    )
+    maximum, tokens, token = 0, set(), None
+    while True:
+        page = (
+            service.files()
+            .list(
+                q=query,
+                spaces="drive",
+                fields="nextPageToken,incompleteSearch,files(name)",
+                pageSize=1000,
+                pageToken=token,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute(num_retries=retries)
+        )
+        if page.get("incompleteSearch"):
+            raise ValueError("Drive вернул неполный список архивов карточек")
+        for item in page.get("files", []):
+            match = pattern.fullmatch(item.get("name", ""))
+            if match:
+                maximum = max(maximum, int(match[1]))
+        token = page.get("nextPageToken")
+        if not token:
+            break
+        if token in tokens:
+            raise ValueError("Drive вернул повторяющуюся страницу файлов")
+        tokens.add(token)
+    return f"{index_prefix}{maximum + 1:04d} {archive_name}"
+
+
+def add_archive(
+    service,
+    archive_path: Path,
+    folder_id: str,
+    retries: int = 3,
+    *,
+    archive_name: str | None = None,
+) -> str:
     """Создать новый ZIP в папке Drive, сохранив все существующие файлы."""
     archive_path = Path(archive_path)
     if not folder_id.strip():
@@ -320,7 +369,7 @@ def add_archive(service, archive_path: Path, folder_id: str, retries: int = 3) -
             resumable=True,
         )
         request = service.files().create(
-            body={"name": archive_path.name, "parents": [folder_id]},
+            body={"name": archive_name or archive_path.name, "parents": [folder_id]},
             media_body=media,
             fields="id",
             supportsAllDrives=True,
@@ -351,11 +400,13 @@ def upload_snapshot(
     cf_access_client_id: str,
     cf_access_client_secret: str,
     folder_id: str,
+    index_prefix: str,
     timeout: int = 60,
     retries: int = 3,
-) -> str:
-    """Загрузить готовый ZIP карточек новым файлом через OAuth Broker."""
-    if not Path(archive_path).is_file():
+) -> tuple[str, Path]:
+    """Загрузить ZIP со следующим индексом и вернуть ID и новый локальный путь."""
+    archive_path = Path(archive_path)
+    if not archive_path.is_file():
         raise FileNotFoundError("ZIP карточек для загрузки отсутствует")
     if not folder_id.strip():
         raise ValueError("Не задана папка Google Drive для ZIP карточек")
@@ -370,7 +421,15 @@ def upload_snapshot(
             retries=retries,
         )
     ) as service:
-        return add_archive(service, archive_path, folder_id, retries)
+        archive_name = next_archive_name(
+            service, folder_id, archive_path.name, index_prefix, retries
+        )
+        file_id = add_archive(
+            service, archive_path, folder_id, retries, archive_name=archive_name
+        )
+        indexed_path = archive_path.with_name(archive_name)
+        os.replace(archive_path, indexed_path)
+        return file_id, indexed_path
 
 
 def upload_database(

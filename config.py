@@ -137,8 +137,9 @@ CLOUDFLARE_ACCESS_CLIENT_ID = os.environ.get("CLOUDFLARE_ACCESS_CLIENT_ID", "")
 CLOUDFLARE_ACCESS_CLIENT_SECRET = os.environ.get("CLOUDFLARE_ACCESS_CLIENT_SECRET", "")
 GOOGLE_DRIVE_TIMEOUT = 60  # тайм-аут одного HTTP-запроса, с
 GOOGLE_DRIVE_MAX_RETRIES = 3  # повторы временных ошибок запроса/части загрузки
-ZIP_NAME_TEMPLATE = "LEXS выгрузка из Битрикс24 на дату {stamp}"  # без расширения
-# {stamp} — дата снимка в SNAPSHOT_TZ, формат «ГГГГ-ММ-ДД ЧЧ-ММ».
+ZIP_NAME_TEMPLATE = "LEXS_выгрузка_из_Битрикс24_на_дату_{stamp}"  # без расширения
+# {stamp} — дата снимка в SNAPSHOT_TZ, формат «ГГГГ_ММ_ДД_ЧЧ_ММ».
+ZIP_INDEX_PREFIX = "05.0002.0002.0001."  # следующий индекс из папки Drive + пробел
 FILE_BRAND = "LEXS"  # префикс имён: LEXS_DEAL_... / LEXS_SALES_...
 
 # Служебная страна сделки — по ID воронки; лида — по префиксу _source.

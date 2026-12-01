@@ -190,6 +190,7 @@ def make_config(root):
             38: "RF",
         },
         "ZIP_NAME_TEMPLATE": "Снимок {stamp}",
+        "ZIP_INDEX_PREFIX": "05.0002.0002.0001.",
         "BASE_DIR": str(root),
         "DEBUG_LOG_PATH": str(root / "debug.log"),
         "ERROR_LOG_PATH": str(root / "error.log"),
@@ -640,7 +641,7 @@ class ExportTests(unittest.TestCase):
         # Имена и export_id используют штатные форматы времени вместо общего STAMP.
         self.assertEqual(
             self.digest(),
-            "8d141b0d6d6144141dabb81388157adb975c3790b0b930df3459b407fc142f23",
+            "19762176cb307199487f7eea35367327c8d6e2f3d766fa474a36e254cd5ab3f2",
         )
 
     def test_snapshot_sqlite_imports_final_zip(self):
@@ -761,6 +762,7 @@ class ExportTests(unittest.TestCase):
                 patch.object(export.os, "name", platform),
             ):
                 self.assertEqual(ctx.database_stamp, "2026_11_23 12-00")
+                self.assertEqual(ctx.zip_stamp, "2026_11_23_12_00")
 
     def test_google_drive_failure_preserves_local_export_and_state(self):
         self.cfg.SNAPSHOT_SQLITE_ENABLED = self.cfg.GOOGLE_DRIVE_ENABLED = True
@@ -808,6 +810,7 @@ class ExportTests(unittest.TestCase):
                     "cf_access_client_id": self.cfg.CLOUDFLARE_ACCESS_CLIENT_ID,
                     "cf_access_client_secret": self.cfg.CLOUDFLARE_ACCESS_CLIENT_SECRET,
                     "folder_id": self.cfg.GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID,
+                    "index_prefix": self.cfg.ZIP_INDEX_PREFIX,
                     "timeout": 1,
                     "retries": 0,
                 },
@@ -815,7 +818,11 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(
                 self.read_json("data/progress.json")["stage"], "google_drive_snapshot"
             )
-            return "cards-id"
+            indexed = archive.with_name(
+                f"{self.cfg.ZIP_INDEX_PREFIX}0032 {archive.name}"
+            )
+            os.replace(archive, indexed)
+            return "cards-id", indexed
 
         with patch.object(
             self.sync.google_api, "upload_snapshot", side_effect=upload
@@ -826,6 +833,10 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(progress["stage"], "done")
         self.assertEqual(progress["google_drive_snapshot_status"], "uploaded")
         self.assertEqual(progress["google_drive_snapshot_file_id"], "cards-id")
+        self.assertEqual(
+            progress["zip"], "05.0002.0002.0001.0032 Снимок 2026_11_23_12_00.zip"
+        )
+        self.assertTrue((self.root / "export" / progress["zip"]).is_file())
 
     def test_snapshot_drive_failure_keeps_zip_state_and_sqlite_upload_result(self):
         self.cfg.GOOGLE_DRIVE_SNAPSHOT_ENABLED = True
@@ -859,7 +870,9 @@ class ExportTests(unittest.TestCase):
                 self.subTest(target=target[1]),
                 patch.object(*target, side_effect=OSError("synthetic failure")),
                 patch.object(
-                    self.sync.google_api, "upload_snapshot", return_value="cards-id"
+                    self.sync.google_api,
+                    "upload_snapshot",
+                    side_effect=lambda archive, **kwargs: ("cards-id", archive),
                 ) as upload,
             ):
                 self.run_sync()
@@ -907,7 +920,7 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(all(p["filter"]["OWNER_ID"] == 1 for p in calls))
         self.assertEqual(
             self.digest(),
-            "b11cfacd12094f6b26a1bc43311394e58239bca7411ebf40f0b592f5a59753d1",
+            "2e56c560d0633b3bdf293a13d21362e82e26357894053e62ac9b1a7da7042885",
         )
 
     def test_country_uses_category_or_source_and_preserves_crm_fields(self):

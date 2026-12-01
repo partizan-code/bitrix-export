@@ -140,8 +140,8 @@ class ExportContext:
 
     @property
     def zip_stamp(self):
-        """2026-08-03 08-30 — дата-время для имени архива (та же TZ)."""
-        return self.started.strftime("%Y-%m-%d %H-%M")
+        """2026_08_03_08_30 — дата-время для имени архива (та же TZ)."""
+        return self.started.strftime("%Y_%m_%d_%H_%M")
 
     @property
     def database_stamp(self):
@@ -546,7 +546,7 @@ def self_iso(dt):
 def make_snapshot_zip(ctx):
     """
     Запаковывает export/snapshot/ в
-    «LEXS выгрузка из Битрикс24 на дату ГГГГ-ММ-ДД ЧЧ-ММ.zip»
+    «LEXS_выгрузка_из_Битрикс24_на_дату_ГГГГ_ММ_ДД_ЧЧ_ММ.zip»
     (шаблон — config.ZIP_NAME_TEMPLATE, дата — из snapshot_at,
     тот же момент и TZ, что у manifest и имён карточек).
 

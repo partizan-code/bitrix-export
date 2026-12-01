@@ -24,6 +24,7 @@ BROKER_OPTIONS = {
     "cf_access_client_id": "synthetic-cf-id",
     "cf_access_client_secret": "synthetic-cf-secret",
 }
+INDEX_PREFIX = "05.0002.0002.0001."
 
 
 class GoogleDriveTests(unittest.TestCase):
@@ -58,13 +59,23 @@ class GoogleDriveTests(unittest.TestCase):
             connection.execute("CREATE TABLE messages (text TEXT)")
             connection.execute("INSERT INTO messages VALUES ('Привет')")
 
-    def test_snapshot_upload_creates_new_files_even_with_the_same_name(self):
+    def test_snapshot_upload_uses_next_index_and_renames_local_zip(self):
+        self.archive = self.archive.with_name(
+            "LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip"
+        )
         self.archive.parent.mkdir()
         with ZipFile(self.archive, "w") as archive:
             archive.writestr("карточка.md", "Текст карточки")
         before = self.archive.read_bytes()
-        for file_id in ("first-id", "second-id"):
+        for index, file_id in enumerate(("first-id", "second-id"), 31):
             with self.subTest(file_id=file_id):
+                self.archive.write_bytes(before)
+                self.files.list.return_value.execute.return_value = {
+                    "files": [{"name": f"{INDEX_PREFIX}{index:04d} previous.zip"}]
+                }
+                indexed = self.archive.with_name(
+                    f"{INDEX_PREFIX}{index + 1:04d} {self.archive.name}"
+                )
                 self.files.create.return_value.next_chunk.side_effect = [
                     (Mock(progress=Mock(return_value=1.0)), None),
                     (None, {"id": file_id}),
@@ -76,11 +87,12 @@ class GoogleDriveTests(unittest.TestCase):
                         google_api.upload_snapshot(
                             self.archive,
                             folder_id="cards-folder",
+                            index_prefix=INDEX_PREFIX,
                             timeout=12,
                             retries=2,
                             **BROKER_OPTIONS,
                         ),
-                        file_id,
+                        (file_id, indexed),
                     )
                 create_service.assert_called_once_with(
                     timeout=12, retries=2, **BROKER_OPTIONS
@@ -88,7 +100,7 @@ class GoogleDriveTests(unittest.TestCase):
                 options = self.files.create.call_args.kwargs
                 self.assertEqual(
                     options["body"],
-                    {"name": self.archive.name, "parents": ["cards-folder"]},
+                    {"name": indexed.name, "parents": ["cards-folder"]},
                 )
                 self.assertEqual(options["fields"], "id")
                 self.assertTrue(options["supportsAllDrives"])
@@ -98,10 +110,11 @@ class GoogleDriveTests(unittest.TestCase):
                 self.files.create.return_value.next_chunk.assert_called_with(
                     num_retries=2
                 )
-                self.assertEqual(self.archive.read_bytes(), before)
+                self.assertFalse(self.archive.exists())
+                self.assertEqual(indexed.read_bytes(), before)
         self.assertEqual(self.files.create.call_count, 2)
         self.assertEqual(self.service.close.call_count, 2)
-        self.files.list.assert_not_called()
+        self.assertEqual(self.files.list.call_count, 2)
         self.files.update.assert_not_called()
         self.files.delete.assert_not_called()
         self.assertIn("загрузка 99%", self.logs.getvalue())
@@ -121,7 +134,10 @@ class GoogleDriveTests(unittest.TestCase):
                     self.assertRaises((OSError, ValueError)),
                 ):
                     google_api.upload_snapshot(
-                        self.archive, folder_id="cards-folder", **BROKER_OPTIONS
+                        self.archive,
+                        folder_id="cards-folder",
+                        index_prefix=INDEX_PREFIX,
+                        **BROKER_OPTIONS,
                     )
                 self.service.close.assert_called_once_with()
                 self.assertTrue(
@@ -135,15 +151,115 @@ class GoogleDriveTests(unittest.TestCase):
         with patch.object(google_api, "create_drive_service") as create_service:
             with self.assertRaises(FileNotFoundError):
                 google_api.upload_snapshot(
-                    self.archive, folder_id="cards-folder", **BROKER_OPTIONS
+                    self.archive,
+                    folder_id="cards-folder",
+                    index_prefix=INDEX_PREFIX,
+                    **BROKER_OPTIONS,
                 )
             self.archive.parent.mkdir()
             self.archive.write_bytes(b"synthetic snapshot")
             with self.assertRaises(ValueError):
                 google_api.upload_snapshot(
-                    self.archive, folder_id=" ", **BROKER_OPTIONS
+                    self.archive,
+                    folder_id=" ",
+                    index_prefix=INDEX_PREFIX,
+                    **BROKER_OPTIONS,
                 )
         create_service.assert_not_called()
+
+    def test_snapshot_index_uses_numeric_maximum_across_all_pages(self):
+        self.files.list.return_value.execute.side_effect = [
+            {"files": [{"name": f"{INDEX_PREFIX}0031 old.zip"}], "nextPageToken": "a"},
+            {"files": [], "nextPageToken": "b"},
+            {
+                "files": [
+                    {"name": f"{INDEX_PREFIX}0030 newer.zip"},
+                    {"name": f"{INDEX_PREFIX}0034 latest.zip"},
+                    {"name": f"{INDEX_PREFIX}9999 unrelated.txt"},
+                    {"name": "05.0002.0002.0002.9999 other.zip"},
+                    {"name": f"{INDEX_PREFIX}broken file.zip"},
+                    {"name": f"extra {INDEX_PREFIX}9999 file.zip"},
+                ]
+            },
+        ]
+        name = "LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip"
+        self.assertEqual(
+            google_api.next_archive_name(
+                self.service, "cards'folder", name, INDEX_PREFIX, 2
+            ),
+            f"{INDEX_PREFIX}0035 {name}",
+        )
+        calls = self.files.list.call_args_list
+        self.assertEqual([call.kwargs["pageToken"] for call in calls], [None, "a", "b"])
+        self.assertIn(
+            "'cards\\'folder' in parents and trashed = false", calls[0].kwargs["q"]
+        )
+        self.assertIn(
+            "mimeType != 'application/vnd.google-apps.folder'", calls[0].kwargs["q"]
+        )
+        self.files.list.return_value.execute.assert_called_with(num_retries=2)
+
+    def test_snapshot_index_starts_at_one_and_can_grow_beyond_four_digits(self):
+        for names, index in (([], "0001"), ([f"{INDEX_PREFIX}9999 old.zip"], "10000")):
+            with self.subTest(index=index):
+                self.files.list.return_value.execute.return_value = {
+                    "files": [{"name": name} for name in names]
+                }
+                self.assertEqual(
+                    google_api.next_archive_name(
+                        self.service, "cards", "new.zip", INDEX_PREFIX
+                    ),
+                    f"{INDEX_PREFIX}{index} new.zip",
+                )
+
+    def test_snapshot_search_failure_preserves_local_zip_without_upload(self):
+        self.archive.parent.mkdir()
+        self.archive.write_bytes(b"snapshot")
+        for pages in (
+            [OSError("network")],
+            [{"files": [], "incompleteSearch": True}],
+            [{"nextPageToken": "a"}, {"nextPageToken": "a"}],
+        ):
+            with self.subTest(pages=pages):
+                self.files.list.return_value.execute.side_effect = pages
+                with (
+                    patch.object(
+                        google_api, "create_drive_service", return_value=self.service
+                    ),
+                    self.assertRaises((ValueError, OSError)),
+                ):
+                    google_api.upload_snapshot(
+                        self.archive,
+                        folder_id="cards",
+                        index_prefix=INDEX_PREFIX,
+                        **BROKER_OPTIONS,
+                    )
+                self.assertEqual(self.archive.read_bytes(), b"snapshot")
+                self.files.create.assert_not_called()
+                self.files.delete.assert_not_called()
+
+    def test_snapshot_local_rename_failure_preserves_original_zip(self):
+        self.archive.parent.mkdir()
+        self.archive.write_bytes(b"snapshot")
+        self.files.create.return_value.next_chunk.return_value = (
+            None,
+            {"id": "new-id"},
+        )
+        with (
+            patch.object(google_api, "create_drive_service", return_value=self.service),
+            patch.object(
+                google_api.os, "replace", side_effect=OSError("rename failed")
+            ),
+            self.assertRaises(OSError),
+        ):
+            google_api.upload_snapshot(
+                self.archive,
+                folder_id="cards",
+                index_prefix=INDEX_PREFIX,
+                **BROKER_OPTIONS,
+            )
+        self.assertEqual(self.archive.read_bytes(), b"snapshot")
+        self.files.delete.assert_not_called()
 
     def test_zip_contains_committed_wal_data_and_replaces_previous_archive(self):
         self.archive.parent.mkdir()
