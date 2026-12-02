@@ -70,12 +70,11 @@ ASSEMBLYAI_API_KEY=<assemblyai_key>
 #### ZIP карточек: новый файл после каждой выгрузки
 
 После завершения локальной выгрузки готовый ZIP вида
-`LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip` автоматически
-добавляется в папку `1y3h39SwSVNTc1XyEKxMnRAYPkdUnrPI-`.
-В [config.py](../config.py) это включено через
+`LEXS_выгрузка_из_Битрикс24_на_дату_2026_12_01_13_02.zip` может автоматически
+добавляться в папку Google Drive. В [config.py](../config.py) отправка карточек
+отключена: `GOOGLE_DRIVE_SNAPSHOT_ENABLED=False`. Для включения задайте
 `GOOGLE_DRIVE_SNAPSHOT_ENABLED=True`; папка задаётся
-`GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID`. Для отключения отправки карточек задайте
-`GOOGLE_DRIVE_SNAPSHOT_ENABLED=False`.
+`GOOGLE_DRIVE_SNAPSHOT_FOLDER_ID`.
 
 Используются те же реквизиты OAuth Broker, тайм-аут и повторы, что описаны ниже.
 Google-аккаунту Connection нужны права просмотра списка и добавления файлов в эту папку и
