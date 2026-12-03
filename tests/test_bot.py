@@ -25,7 +25,7 @@ class BotTests(unittest.TestCase):
         )
         cfg = types.ModuleType("config")
         cfg.DATA_DIR = cfg.EXPORT_DIR = str(self.root)
-        cfg.EXPORT_SCHEDULE_HOUR = 21
+        cfg.EXPORT_SCHEDULE_HOUR = 23
         cfg.EXPORT_SCHEDULE_MINUTE = 0
         cfg.EXPORT_SCHEDULE_TZ = "Europe/Minsk"
         cfg.ADMIN_ID = 99
@@ -301,11 +301,11 @@ class BotTests(unittest.TestCase):
         self.assertTrue(job.coalesce)
         self.assertEqual(job.misfire_grace_time, 60)
         tz = ZoneInfo("Europe/Minsk")
-        for day, hour, minute, expected_day in ((1, 20, 59, 1), (1, 21, 1, 2)):
+        for day, hour, minute, expected_day in ((1, 22, 59, 1), (1, 23, 1, 2)):
             now = datetime(2026, 12, day, hour, minute, tzinfo=tz)
             self.assertEqual(
                 job.trigger.get_next_fire_time(None, now),
-                datetime(2026, 12, expected_day, 21, tzinfo=tz),
+                datetime(2026, 12, expected_day, 23, tzinfo=tz),
             )
 
     def test_monitor_cleans_lock_even_without_available_chats(self):

@@ -116,7 +116,7 @@ REEXPORT_CLOSED_ON_CHANGE = False
 
 # Ежедневное расписание выгрузки внутри Telegram-бота
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "").strip() or "0")  # чат ошибок расписания
-EXPORT_SCHEDULE_HOUR = 21  # ежедневный запуск внутри Telegram-бота
+EXPORT_SCHEDULE_HOUR = 23  # ежедневный запуск внутри Telegram-бота
 EXPORT_SCHEDULE_MINUTE = 0
 EXPORT_SCHEDULE_TZ = "Europe/Minsk"  # не зависит от часового пояса сервера
 
