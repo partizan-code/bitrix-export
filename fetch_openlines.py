@@ -323,7 +323,7 @@ def get_chat_history(client, chat_id, max_pages=None, *, session_id=None):
 
     method = "imopenlines.session.history.get"
     params = {"CHAT_ID": int(chat_id)}
-    messages, users_info, cursors = {}, {}, set()
+    messages, users_info, files, cursors = {}, {}, {}, set()
     explicit_session = session_id is not None
 
     def incomplete(reason: str) -> BitrixError:
@@ -363,8 +363,12 @@ def get_chat_history(client, chat_id, max_pages=None, *, session_id=None):
 
         raw_msgs = res.get("message") or {}
         raw_users = res.get("users") or {}
-        if not isinstance(raw_msgs, dict) or not isinstance(raw_users, dict):
+        raw_files = res.get("files") or {}
+        if not all(
+            isinstance(value, dict) for value in (raw_msgs, raw_users, raw_files)
+        ):
             raise incomplete("некорректная структура сообщений или пользователей")
+        files.update({str(key): value for key, value in raw_files.items()})
         for uid, u in raw_users.items():
             if not isinstance(u, dict):
                 raise incomplete("некорректная запись пользователя")
@@ -389,6 +393,18 @@ def get_chat_history(client, chat_id, max_pages=None, *, session_id=None):
                 },
             )
         if res.get("hasNextPage") is False:
+            for msg in messages.values():
+                params = msg.get("params") or {}
+                ids = params.get("fileId") or [] if isinstance(params, dict) else []
+                if not isinstance(ids, list):
+                    ids = [ids]
+                if ids:
+                    msg["files"] = [
+                        {"id": fid, **(files.get(str(fid)) or {})}
+                        if isinstance(files.get(str(fid), {}), dict)
+                        else {"id": fid}
+                        for fid in ids
+                    ]
             result = sorted(
                 messages.values(), key=lambda x: (x["time"] or "", int(x["id"]))
             )
@@ -474,6 +490,8 @@ def classify_sender(sender_id, users_map, users_info, client_name):
 def is_system_message(msg):
     """Отсеять известные уведомления ОЛ, сохранив обычный текст отправителя 0."""
     if str(msg.get("sender_id")) != "0":
+        return False
+    if msg.get("files"):
         return False
     text = " ".join(clean_text(msg.get("text") or "").casefold().split())
     params = msg.get("params") or {}

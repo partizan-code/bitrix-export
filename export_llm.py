@@ -345,6 +345,10 @@ def deal_markdown(deal, touchpoints, users_map, stages_map, entity="deal"):
                 lines.append(f"  {tl}")
         else:
             lines.append(f"[{ts}] {icon} {who_tag}{stage_tag}: (без текста)")
+        for attachment in tp["content"].get("attachments") or []:
+            url = attachment.get("url_download")
+            if url:
+                lines.append(f"  {url}")
     lines.append("")
 
     # все поля сделки/лида (кроме уже показанных в шапке)

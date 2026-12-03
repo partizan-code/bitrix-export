@@ -198,7 +198,9 @@ def process_entity(
                 {"chat": chat, "session_ids": session_ids, "messages": messages}
             )
             for msg in messages:
-                if not msg.get("text") or fetch_openlines.is_system_message(msg):
+                if (
+                    not msg.get("text") and not msg.get("files")
+                ) or fetch_openlines.is_system_message(msg):
                     continue
                 sender = fetch_openlines.classify_sender(
                     msg["sender_id"], users_map, users_info, deal["_contact_name"]

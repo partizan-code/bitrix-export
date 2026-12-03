@@ -109,7 +109,7 @@
 | [crm.stagehistory.list](https://apidocs.bitrix24.ru/api-reference/crm/crm-stage-history-list.html) | `fetch_deals.py:311` | `entityTypeId=1/2`, `OWNER_ID`, поля и извлечение `result.items` согласованы |
 | [crm.activity.list](https://apidocs.bitrix24.ru/api-reference/crm/timeline/activities/activity-base/crm-activity-list.html) | `fetch_activities.py:80,185` | Параметры выборки дел согласованы; `FILES` запрашивается явно, добор через `get` условный |
 | [crm.activity.get](https://apidocs.bitrix24.ru/api-reference/crm/timeline/activities/activity-base/crm-activity-get.html) | `fetch_activities.py:107`, `scripts/diag_download.py:109` | `id` корректен; FILES относится к Диску, WebDAV-вложения не поддержаны |
-| [crm.timeline.comment.list](https://apidocs.bitrix24.ru/api-reference/crm/timeline/comments/crm-timeline-comment-list.html) | `fetch_activities.py:218` | Обязательные `ENTITY_ID/ENTITY_TYPE`, поля, сортировка и стандартная пагинация согласованы; вложения не нормализуются |
+| [crm.timeline.comment.list](https://apidocs.bitrix24.ru/api-reference/crm/timeline/comments/crm-timeline-comment-list.html) | `fetch_activities.py:218` | Обязательные `ENTITY_ID/ENTITY_TYPE`, поля, сортировка и стандартная пагинация согласованы; ссылки вложений нормализуются |
 | [imopenlines.crm.chat.get](https://apidocs.bitrix24.ru/api-reference/imopenlines/openlines/chats/imopenlines-crm-chat-get.html) | `fetch_openlines.py:51` | Тип сущности, ID, `ACTIVE_ONLY=N` и массив привязок согласованы |
 | [imopenlines.session.history.get](https://apidocs.bitrix24.ru/api-reference/imopenlines/openlines/sessions/imopenlines-session-history-get.html) | `fetch_openlines.get_chat_history`, `OpenLinesHistory` | Все страницы каждого доступного SESSION_ID, `LAST_ID/LAST_DATE`, проверка chatId/sessionId; ошибка при неполноте |
 | [imopenlines.v2.Session.list](https://apidocs.bitrix24.ru/api-reference/imopenlines/statistics/imopenlines-v2-session-list.html) | `fetch_openlines.collect_sessions` | Основной экспорт и сравнение: `result.sessions`, `offset/limit`, `hasNextPage`, окна до 365 дней, дробление по offset, предел запросов; полнота зависит от прав и тарифа |
@@ -238,9 +238,9 @@ scope/прав может выглядеть как отсутствие кас�
    способ автоматически не переносится. В `scripts/diag_filter.py` подсчёт
    `total` является целью диагностики и должен сохраниться.
    [Рекомендации по большим выборкам](https://apidocs.bitrix24.ru/settings/performance/huge-data.html).
-6. **Уточнить полноту файлов и акторов.** Дела могут возвращать WebDAV-вложения,
-   комментарии и сообщения — файлы, которые текущая нормализация не включает
-   в касания. Это ограничение охвата, а не доказательство ошибки `disk.file.get`.
+6. **Уточнить полноту файлов и акторов.** Дела могут возвращать WebDAV-вложения;
+   вложения комментариев и сообщений зависят от данных и прав API. Это
+   ограничение охвата, а не доказательство ошибки `disk.file.get`.
    `RESPONSIBLE_ID` дела обозначает ответственного за дело; для сторонних
    телефоний соответствие реальному участнику звонка нужно подтверждать
    отдельно. Поля типа пользователя/коннектора следует сохранять при разборе

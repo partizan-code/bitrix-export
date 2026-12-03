@@ -333,7 +333,7 @@ def prepare_entity(
             if fetch_openlines.is_system_message(msg):
                 filtered.add(mk)
                 continue
-            if not msg.get("text"):
+            if not msg.get("text") and not msg.get("files"):
                 continue
             sender = fetch_openlines.classify_sender(
                 msg["sender_id"],

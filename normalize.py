@@ -91,6 +91,27 @@ def tp_from_call(deal, call, users_map, history, stages_map, transcript_info):
 
 
 # ------------------------------------------------------------------ чаты ОЛ
+def attachments(files):
+    """Сохранить идентификаторы и доступные ссылки вложений."""
+    result = []
+    for file in files:
+        if not isinstance(file, dict):
+            continue
+        try:
+            file_id = int(file.get("id"))
+        except (TypeError, ValueError):
+            continue
+        result.append(
+            {
+                "id": file_id,
+                "name": file.get("name"),
+                "type": file.get("type"),
+                "url_download": file.get("urldownload") or file.get("urlDownload"),
+            }
+        )
+    return result
+
+
 def tp_from_ol_message(deal, chat, msg, sender, history, stages_map):
     tp = _base(deal, msg["time"], chat["channel"], "message")
     tp["touchpoint_id"] = f"ol_{chat['chat_id']}_{msg['id']}"
@@ -102,6 +123,8 @@ def tp_from_ol_message(deal, chat, msg, sender, history, stages_map):
     else:
         tp["direction"] = "internal"
     tp["content"] = {"type": "text", "text": msg["text"]}
+    if msg.get("files"):
+        tp["content"]["attachments"] = attachments(msg["files"])
     tp["source"] = {"chat_id": chat["chat_id"], "message_id": msg["id"]}
     return _fill_stage(tp, history, stages_map)
 
@@ -118,6 +141,15 @@ def tp_from_comment(deal, row, users_map, history, stages_map):
     }
     tp["direction"] = "internal"
     tp["content"] = {"type": "text", "text": row.get("COMMENT") or ""}
+    files = row.get("FILES") or {}
+    if isinstance(files, dict) and files:
+        tp["content"]["attachments"] = attachments(
+            [
+                {"id": key, **value}
+                for key, value in files.items()
+                if isinstance(value, dict)
+            ]
+        )
     tp["source"] = {"comment_id": row["ID"]}
     return _fill_stage(tp, history, stages_map)
 

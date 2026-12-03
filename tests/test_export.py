@@ -1628,6 +1628,11 @@ class ExportTests(unittest.TestCase):
                     page = self.chat_page("3")
                     page.update(chatId=61, sessionId=319)
                     page["message"]["3"]["senderid"] = "17"
+                    page["message"]["3"]["text"] = ""
+                    page["message"]["3"]["params"] = {"fileId": [777]}
+                    page["files"] = {
+                        "777": {"urldownload": "https://example.invalid/refresh"}
+                    }
                     return page
                 page = original(method, params)
                 page["message"]["1"]["text"] = "Уточнённое сообщение"
@@ -1680,6 +1685,10 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(
                 {int(t["source"]["message_id"]) for t in tps if module.message_key(t)},
                 {1, 3},
+            )
+            self.assertIn(
+                "https://example.invalid/refresh",
+                self.sync.store.load_md(did, entity=entity),
             )
             self.assertEqual(
                 self.read_json(f"raw/{entity}_{did}.json")["ol_chats"][0][
@@ -2059,6 +2068,81 @@ class ExportTests(unittest.TestCase):
         messages, _ = self.sync.fetch_openlines.get_chat_history(client, 61)
         self.assertEqual([m["id"] for m in messages], ["10"])
         self.assertEqual(client.result.call_count, 2)
+
+    def test_chat_files_are_joined_across_pages_and_missing_ids_remain(self):
+        first = self.chat_page(10, more=True, next_id=10, next_date=100)
+        first["message"]["10"]["params"] = {"fileId": [501, 502, 503]}
+        first["files"] = {
+            "501": {"id": 501, "urldownload": "https://example.invalid/501"}
+        }
+        last = self.chat_page()
+        last["files"] = {
+            "502": {"id": 502, "urldownload": "https://example.invalid/502"}
+        }
+        client = Mock()
+        client.result.side_effect = [first, last]
+        messages, _ = self.sync.fetch_openlines.get_chat_history(client, 61)
+        self.assertEqual([f["id"] for f in messages[0]["files"]], [501, 502, 503])
+        self.assertEqual(
+            messages[0]["files"][1]["urldownload"], "https://example.invalid/502"
+        )
+        self.assertEqual(messages[0]["files"][2], {"id": 503})
+
+    def test_attachments_survive_sync_for_deals_and_leads(self):
+        original = self.client.answer
+
+        def answer(kind, method, params):
+            response = original(kind, method, params)
+            if method == "imopenlines.session.history.get":
+                response["message"]["80"] = {
+                    "id": "80",
+                    "senderid": "17",
+                    "date": ISO,
+                    "text": "",
+                    "params": {"fileId": [501, 502]},
+                }
+                response["files"] = {
+                    "501": {
+                        "id": 501,
+                        "type": "image",
+                        "urldownload": "https://example.invalid/chat",
+                    },
+                    "502": {
+                        "id": 502,
+                        "name": "document.pdf",
+                        "urldownload": "https://example.invalid/doc",
+                    },
+                }
+            if method == "crm.timeline.comment.list":
+                response[0]["FILES"] = {
+                    "601": {
+                        "id": 601,
+                        "urlDownload": "https://example.invalid/comment",
+                    },
+                    "602": {"id": 602, "urlDownload": "https://example.invalid/second"},
+                }
+            return response
+
+        with patch.object(self.client, "answer", side_effect=answer):
+            self.run_sync()
+        for entity in ("deal", "lead"):
+            rows = self.sync.store.load_tps(1, entity=entity)
+            msg = next(t for t in rows if str(t["source"].get("message_id")) == "80")
+            comment = next(t for t in rows if t["event_type"] == "comment")
+            self.assertEqual(
+                [f["id"] for f in msg["content"]["attachments"]], [501, 502]
+            )
+            self.assertEqual(
+                [f["id"] for f in comment["content"]["attachments"]], [601, 602]
+            )
+            raw = self.read_json(f"raw/{entity}_1.json")
+            raw_msg = next(m for m in raw["ol_chats"][0]["messages"] if m["id"] == "80")
+            self.assertEqual(
+                raw_msg["files"][0]["urldownload"], "https://example.invalid/chat"
+            )
+            card = self.sync.store.load_md(1, entity=entity)
+            for url in ("chat", "doc", "comment", "second"):
+                self.assertIn(f"https://example.invalid/{url}", card)
 
     def test_chat_session_repeated_cursor_and_page_limit_are_errors(self):
         page = self.chat_page("10", more=True, next_id=10, next_date=100)
